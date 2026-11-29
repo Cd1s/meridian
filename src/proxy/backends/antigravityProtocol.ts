@@ -396,6 +396,39 @@ export function toolChoiceInstruction(request: AgRequest): string {
     : "Choose whether to call a client tool or answer the user."
   return instruction + (parallelAgTool(request) ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallelAgTool(request)!.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallelAgTool(request)) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
 }
+/** Identity of everything renderAgPrompt sends besides the conversation: when it is unchanged, a live session already has it. */
+export function agPromptContextKey(request: AgRequest, nativeTools: string[] = []): string {
+  return stable({
+    system: request.system ?? null,
+    tools: availableAgTools(request),
+    parallel: parallelAgTool(request)?.name ?? null,
+    native: nativeTools,
+    format: request.output_config?.format ?? null,
+  })
+}
+function toolChoiceDelta(request: AgRequest): string {
+  const instruction = request.tool_choice?.type === "tool" ? `For this response you must call the client tool ${request.tool_choice.name}. Do not answer with prose.`
+    : request.tool_choice?.type === "any" ? "For this response you must call a client tool. Do not answer with prose."
+    : request.tool_choice?.type === "none" ? "For this response do not call client tools. Answer the user."
+    : "Choose whether to call a client tool or answer the user."
+  const parallel = parallelAgTool(request)
+  return instruction + (parallel ? ` For independent parallel client actions, call the meridian_client MCP tool ${parallel.name} as before.` : "")
+}
+/**
+ * Prompt for a new turn in a live native session whose Meridian rules, client system instructions,
+ * tool definitions and output schema were already sent earlier in the same session and are unchanged:
+ * only the new conversation messages are sent, so the session neither re-reads nor re-stores them.
+ */
+export function renderAgDeltaPrompt(request: AgRequest): string {
+  return [
+    "Continue serving the same client through Meridian. Everything from the first input step of this conversation still applies unchanged: the Meridian rules, the client system instructions and the complete client tool definitions. Answer the client's latest user message.",
+    request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
+    toolChoiceDelta(request),
+    request.output_config?.format ? "Submit the final response using the native finish tool, following the client schema given earlier." : "",
+    "The JSON below holds only the client messages that are new since the previous input step.",
+    "Client conversation:\n" + JSON.stringify(request.messages),
+  ].filter(Boolean).join("\n\n")
+}
 export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], omitted = false): string {
   return [
     "You are serving a client through Meridian. Follow the client's instructions and answer its latest user message.",

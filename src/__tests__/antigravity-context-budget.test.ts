@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
-import { blocks, parseAgRequest, renderAgPrompt, type AgMessage } from "../proxy/backends/antigravityProtocol"
+import { agPromptContextKey, blocks, parseAgRequest, renderAgDeltaPrompt, renderAgPrompt, type AgMessage } from "../proxy/backends/antigravityProtocol"
 import { estimateAgTextTokens } from "../proxy/backends/antigravityTokens"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 
@@ -285,5 +285,39 @@ describe("Antigravity oversized client context", () => {
     const written = (await steps()).map(step => step.prompt)
     expect(written.some(prompt => prompt.startsWith("Context loading step."))).toBe(false)
     expect(written.at(-1)).toContain("short system")
+  })
+})
+
+describe("Antigravity live session delta prompts", () => {
+  const SYSTEM = "SYSTEM-RULE-DELTA keep answers short. " + "Background policy text for the client. ".repeat(300)
+
+  it("sends only the new messages on a live turn when system and tools are unchanged", async () => {
+    const { send, steps } = await fixture()
+    const messages: AgMessage[] = [text("SKIP_TOOLS first turn")]
+    const first = await send(messages, { system: SYSTEM })
+    expect(first.status).toBe(200)
+    messages.push(assistant(((await first.json()) as { content: { text: string }[] }).content[0]!.text))
+    messages.push(text("SKIP_TOOLS second turn"))
+    expect((await send(messages, { system: SYSTEM })).status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).toBe(frames[0]!.pid)
+    expect(frames[0]!.prompt).toContain("SYSTEM-RULE-DELTA")
+    expect(frames[1]!.prompt).not.toContain("SYSTEM-RULE-DELTA")
+    expect(frames[1]!.prompt).not.toContain('"input_schema"')
+    expect(frames[1]!.prompt).toContain("still applies unchanged")
+    expect(unpack(frames[1]!.prompt).at(-1)).toEqual({ role: "user", content: [{ type: "text", text: "SKIP_TOOLS second turn" }] })
+    expect(Buffer.byteLength(frames[1]!.prompt)).toBeLessThan(Buffer.byteLength(frames[0]!.prompt) / 4)
+  })
+
+  it("keys the delta on system, tools and schema, and leaves them out of the delta prompt", () => {
+    const base = { model: "fixture-model", max_tokens: 128, stream: true, tools, system: SYSTEM, messages: [text("SKIP_TOOLS hi")] } as any
+    expect(agPromptContextKey(base)).toBe(agPromptContextKey({ ...base, messages: [text("other")] }))
+    expect(agPromptContextKey(base)).not.toBe(agPromptContextKey({ ...base, system: SYSTEM + " CHANGED" }))
+    expect(agPromptContextKey(base)).not.toBe(agPromptContextKey({ ...base, tools: [...tools, { name: "extra", input_schema: { type: "object" } }] }))
+    const prompt = renderAgDeltaPrompt(base)
+    expect(prompt).not.toContain("SYSTEM-RULE-DELTA")
+    expect(prompt).not.toContain('"input_schema"')
+    expect(unpack(prompt)).toEqual([{ role: "user", content: "SKIP_TOOLS hi" }])
   })
 })

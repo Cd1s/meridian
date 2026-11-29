@@ -16,7 +16,7 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, blocks, agClientToolCallLimit, agPromptByteLimit, AGY_1513_INPUT_STEP_BYTES, renderAgPrompt, contractKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, blocks, agClientToolCallLimit, agPromptByteLimit, AGY_1513_INPUT_STEP_BYTES, renderAgPrompt, renderAgDeltaPrompt, agPromptContextKey, contractKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, agContextBudget, assertAgStep, agLatestPayloadBytes, planAgHistory, planAgLatestContent, agClientContextRequest, planAgClientContext } from "./antigravityHistory"
 
 /** agy release whose probes, model catalog and context windows this build validates. */
@@ -135,6 +135,8 @@ export class AntigravityRun {
   private replayInputIndex?: number
   private replaySeenIndex = -1
   private clientContextLoaded = false
+  /** agPromptContextKey of the system/tools/schema last sent to this native session. */
+  private sentContextKey: string | undefined
   private replayFinalText = false
   private streamedResponseStep?: number
   private streamedResponseText = ""
@@ -341,6 +343,7 @@ export class AntigravityRun {
       this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal)
       const messages = await this.attachments.messages(this.request.messages.slice(this.restored?.count ?? 0))
       this.steps = this.plan({ ...this.request, messages })
+      this.sentContextKey = agPromptContextKey(this.request, agNativeTools(this.runtime.options))
       this.latestSplit = this.steps.some(step => step.includes("Current request part"))
       this.textCursor.begin(this.steps.length > 1)
       if (this.loadingHistory) await writeFile(join(this.workspace, "history-loading"), "", { mode: 0o600 })
@@ -609,9 +612,13 @@ export class AntigravityRun {
       const native = agNativeTools(this.runtime.options)
       const maxTokens = Math.min(this.runtime.historyLimits.stepTokens, this.runtime.contextBudget(request.model) - (request.max_tokens ?? 8192) - 32)
       if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
-      const context = this.withClientContext(continuationRequest, this.runtime.promptBytes || this.runtime.historyLimits.stepBytes, maxTokens)
+      const contextKey = agPromptContextKey(request, native)
+      const deltaPrompt = contextKey === this.sentContextKey ? renderAgDeltaPrompt(continuationRequest) + this.promptSuffix : undefined
+      const deltaFits = deltaPrompt !== undefined && (!this.runtime.promptBytes || Buffer.byteLength(deltaPrompt) <= this.runtime.promptBytes) && estimateAgTextTokens(deltaPrompt) <= maxTokens
+      const context = deltaFits ? { request: continuationRequest, pre: [] as string[] } : this.withClientContext(continuationRequest, this.runtime.promptBytes || this.runtime.historyLimits.stepBytes, maxTokens)
       const renderRequest = context.request
-      const fullPrompt = renderAgPrompt(renderRequest, native) + this.promptSuffix
+      const fullPrompt = deltaFits ? deltaPrompt! : renderAgPrompt(renderRequest, native) + this.promptSuffix
+      this.sentContextKey = contextKey
       if ((!this.runtime.promptBytes || Buffer.byteLength(fullPrompt) <= this.runtime.promptBytes) && estimateAgTextTokens(fullPrompt) <= maxTokens) {
         this.steps = [...context.pre, fullPrompt]
       } else {
