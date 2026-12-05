@@ -300,17 +300,18 @@ function planLatestTail(
     const splitTemplate = promptTemplate(latestFinalPrompt(request, native, suffix, sentinel, splitTotal, splitTotal, tail), encodedFragment(sentinel))
     while (low <= high) {
       guard()
-      const candidate = utf8Boundary(lastBytes, Math.floor((low + high) / 2), 0)
-      const suffixFragment = lastBytes.subarray(candidate).toString('utf8')
+      const mid = Math.floor((low + high) / 2)
+      const candidate = utf8Boundary(lastBytes, mid, 0)
       if (candidate === 0) {
-        low = Math.floor((low + high) / 2) + 1
+        low = mid + 1
         continue
       }
+      const suffixFragment = lastBytes.subarray(candidate).toString('utf8')
       if (fitsTemplate(splitTemplate, suffixFragment, limit, tokenLimit)) {
         split = candidate
-        high = candidate - 1
+        high = mid - 1
       } else {
-        low = candidate + 1
+        low = mid + 1
       }
     }
     if (split <= 0) throw new AntigravityError('prompt is too long: latest request exceeds the per-step input limit')
