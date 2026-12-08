@@ -116,7 +116,7 @@ export function replayAgAnswer(answer: AgCompletedAnswer, stream: boolean, heade
   const replayHeaders = { ...headers, 'x-meridian-response-replayed': 'true', 'cache-control': 'no-store' }
   if (!stream) return Response.json(answer, { headers: replayHeaders })
   function* frames() {
-    yield { type: 'message_start', message: { ...answer, content: [], stop_reason: null, stop_sequence: null, usage: { ...answer.usage, output_tokens: 0 } } }
+    yield { type: 'message_start', message: { ...answer, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }
     for (const [index, block] of answer.content.entries()) {
       yield { type: 'content_block_start', index, content_block: block.type === 'text' ? { type: 'text', text: '' } : { ...block, input: {} } }
       const text = block.type === 'text' ? block.text : JSON.stringify(block.input)

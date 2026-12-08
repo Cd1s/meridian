@@ -220,9 +220,11 @@ async function main(inputPrompt) {
   const history = JSON.parse(prompt.split('Client conversation:\n').at(-1))
   const lastContent = history.at(-1).content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
+  const marked = prompt.match(/USAGE_(\d+)_(\d+)_(\d+)/)?.slice(1).map(Number)
+  const report = ([input, cache, output]) => emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
   let answer = replayedResults.length ? replayedResults.map(b => (b.is_error ? 'FAILED:' : '') + b.content).join('|') : 'READY'
   if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 5 } } })
+    report(marked ?? [100, 0, 5])
     const calls = Array.from({ length: prompt.includes('PARALLEL2') ? 2 : 1 }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
     if (prompt.includes('RPC_RETRY')) calls.push(rpc('tools/call', {name:tools[0].name,arguments:{key:'probe0'}},2))
     const results = await Promise.all(calls)
@@ -249,8 +251,14 @@ async function main(inputPrompt) {
     if (nativePrompts.length !== 2 || prompt.includes('NATIVE_FIRST')) throw new Error('Native continuation replayed history or spawned another process')
     answer = 'NATIVE_REUSED'
   }
+  if (prompt.includes('TWO_MODEL_CALLS')) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 4000, output_tokens: 7, cache_read_tokens: 500 } } })
   emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: answer } })
-  emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 120, output_tokens: 10, cache_read_tokens: 20 } } })
+  if (!prompt.includes('NO_FINAL_USAGE')) report(marked ?? [120, 20, 10])
+  if (prompt.includes('SUBAGENT_SMALL_USAGE')) {
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'subagent', usage: { input_tokens: 15, output_tokens: 3, cache_read_tokens: 5 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'tool', usage: { input_tokens: 10, output_tokens: 2, cache_read_tokens: 5 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 4, cache_read_tokens: 10 } } })
+  }
   const schemaPath = args.includes('--json-schema') && args[args.indexOf('--json-schema') + 1]
   if (schemaPath) JSON.parse(readFileSync(schemaPath, 'utf8'))
   emit({ event: 'result', result: { status: 'SUCCESS', ...(schemaPath && !prompt.includes('MISSING_STRUCTURED') ? { structured_output: prompt.includes('BAD_STRUCTURED') ? { output: { answer } } : { answer } } : {}) } })

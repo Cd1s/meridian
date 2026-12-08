@@ -28,6 +28,16 @@ function fixture(options = {}) {
 const tool = { name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }
 const initial = (content = "Get receipt") => ({ model: "fixture-model", max_tokens: 100, messages: [{ role: "user", content }], tools: [tool] })
 afterEach(async () => { for (const close of closing.splice(0)) await close() })
+function usageObserver() {
+  const metrics: Array<{ inputTokens: number; outputTokens: number; cacheReadTokens: number }> = []
+  const observed: unknown[] = []
+  const plugin = {
+    name: "usage-capture",
+    onResponse: ({ response }: { response: unknown }) => { observed.push((response as TestReply).usage) },
+    onTelemetry: ({ metric }: { metric: unknown }) => { metrics.push(metric as typeof metrics[number]) },
+  }
+  return { metrics, observed, plugin }
+}
 
 describe("Antigravity request contract", () => {
   it("shrinks oldest inline images with a neutral notice before the body limit", () => {
@@ -399,6 +409,38 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(call.input).toEqual({ key: "café/你好/🧪.txt" })
     const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "done" }] }] })
     expect((await decode(response)).content[0]?.text).toBe("UNICODE_OK")
+  })
+  it("reports the latest parent call while telemetry sums parent and other-conversation usage", async () => {
+    const { metrics, observed, plugin } = usageObserver()
+    const { send } = fixture({ plugins: [plugin] })
+    const latest = { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 }
+    const answer = await decode(await send({ ...initial("TWO_MODEL_CALLS SUBAGENT_SMALL_USAGE"), tools: [] }))
+    expect(answer.usage).toEqual(latest)
+    expect(observed).toEqual([latest])
+    expect(metrics).toHaveLength(1)
+    expect(metrics[0]).toMatchObject({ inputTokens: 4170, outputTokens: 26, cacheReadTokens: 540 })
+    const streamed = await send({ ...initial("TWO_MODEL_CALLS SUBAGENT_SMALL_USAGE"), tools: [], stream: true })
+    const events = (await streamed.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
+    expect(events.find(event => event.type === "message_delta")?.usage).toEqual(latest)
+  })
+  it("reports zero message_start usage on a warm stream and the latest call in message_delta", async () => {
+    const { send, runtime } = fixture({ reuseConversations: true })
+    const first = await decode(await send({ ...initial("SKIP_TOOLS"), tools: [] }))
+    const streamed = await send({
+      ...initial(),
+      tools: [],
+      stream: true,
+      messages: [
+        { role: "user", content: "SKIP_TOOLS" },
+        { role: "assistant", content: first.content },
+        { role: "user", content: "SKIP_TOOLS TWO_MODEL_CALLS USAGE_100_30_7" },
+      ],
+    })
+    expect(streamed.status).toBe(200)
+    expect(runtime.reused).toBe(1)
+    const events = (await streamed.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
+    expect(events.find(event => event.type === "message_start")?.message.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+    expect(events.find(event => event.type === "message_delta")?.usage).toEqual({ input_tokens: 100, output_tokens: 7, cache_read_input_tokens: 30, cache_creation_input_tokens: 0 })
   })
   for (const separateMessage of [false, true]) it(`preserves pending tools when steering arrives in ${separateMessage ? "a separate user message" : "the result message"}`, async () => {
     const { send, runtime } = fixture()

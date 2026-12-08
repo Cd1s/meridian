@@ -125,6 +125,7 @@ export class AntigravityRun {
   private workspace?: string
   conversationId?: string
   continuation = "new"
+  latestUsage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
   private readonly timingStarted = performance.now()
   private timingReported = false
   private spareMode: "hit" | "miss" | "off" = "off"
@@ -416,20 +417,20 @@ export class AntigravityRun {
           if (event.event === "init" && event.conversation_id && !this.conversationId) this.conversationId = event.conversation_id
           if (this.steps.length > 1 && !this.acceptReplayFrame(event)) return
           const step = event.step_update
-          if (step?.state === "DONE" && step.usage) {
-            this.reportedInput = Math.max(this.reportedInput, step.usage.input_tokens ?? 0)
-            this.outputTokens += step.usage.output_tokens ?? 0
-          }
+          const usage = step?.state === "DONE" && step.usage ? { input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 } : undefined
+          const cid = step?.conversation_id ?? event.conversation_id
+          const isParentConversation = cid === undefined || (this.conversationId !== undefined && cid === this.conversationId)
+          const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
           if (this.loadingHistory) {
             if (step?.step_type === "tool" || step?.step_type === "subagent") {
               // agy can emit a native action frame while priming history. Do not expose or execute it.
               // The terminal result still advances the replay to the current request.
               return
             }
-            if (step?.state === "DONE" && step.usage) {
-              this.primingUsage.input += step.usage.input_tokens ?? 0
-              this.primingUsage.output += step.usage.output_tokens ?? 0
-              this.primingUsage.cache += step.usage.cache_read_tokens ?? 0
+            if (usage) {
+              this.primingUsage.input += usage.input
+              this.primingUsage.output += usage.output
+              this.primingUsage.cache += usage.cache
             }
             if (event.event === "result" && event.result) {
               if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
@@ -451,7 +452,7 @@ export class AntigravityRun {
             this.queue.push({ kind: "text", text: step.text_delta })
           }
           if (textAllowed && step?.step_type === "agent_response" && step.text_delta) this.markTiming("firstToken")
-          if (step?.state === "DONE" && step.usage) this.queue.push({ kind: "usage", input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 })
+          if (usage) this.queue.push({ kind: "usage", ...usage, parent: isParentUsage })
           if (event.event === "result" && event.result) {
             if (textAllowed && event.result.response && !this.request.output_config?.format) {
               const missing = this.missingResponseText(event.result.response)
@@ -599,6 +600,7 @@ export class AntigravityRun {
   rememberCompleted(): void { this.completedSnapshot = true }
   async resume(request: AgRequest, signal?: AbortSignal): Promise<void> {
     this.completedSnapshot = false
+    this.latestUsage = undefined
     this.continuation = "live"
     this.busy = true
     this.lastActionWasClientTool = false
