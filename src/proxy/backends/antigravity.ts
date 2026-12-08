@@ -399,7 +399,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     const outcome = await decision
     clearTimeout(holdTimer)
     if (outcome.error !== undefined) throw outcome.error
-    const baseMessage = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { ...(run.latestUsage ?? { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }), output_tokens: 0 } }
+    const baseMessage = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
     const encoder = new TextEncoder()
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {

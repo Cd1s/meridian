@@ -439,6 +439,25 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(metrics).toHaveLength(1)
     expect(metrics[0]).toMatchObject(spend)
   })
+  it("starts a warm stream with zero usage and reports the latest call in message_delta", async () => {
+    const { send, runtime } = fixture({ reuseConversations: true })
+    const first = await decode(await send({ ...initial("SKIP_TOOLS"), tools: [] }))
+    const response = await send({
+      ...initial(),
+      tools: [],
+      stream: true,
+      messages: [
+        { role: "user", content: "SKIP_TOOLS" },
+        { role: "assistant", content: first.content },
+        { role: "user", content: "SKIP_TOOLS USAGE_100_30_7" },
+      ],
+    })
+    expect(response.status).toBe(200)
+    expect(runtime.reused).toBe(1)
+    const events = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
+    expect(events.find(event => event.type === "message_start")?.message.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+    expect(events.find(event => event.type === "message_delta")?.usage).toEqual({ input_tokens: 100, output_tokens: 7, cache_read_input_tokens: 30, cache_creation_input_tokens: 0 })
+  })
   for (const prompt of ["INIT_CID SUBAGENT_SMALL_USAGE", "SUBAGENT_SMALL_USAGE"]) it(`ignores non-parent tool, subagent, foreign-conversation, or empty-id usage frames (${prompt.includes("INIT_CID") ? "established parent id" : "unknown parent id"})`, async () => {
     const { metrics, observed, plugin } = usageObserver()
     const { send } = fixture({ plugins: [plugin] })
