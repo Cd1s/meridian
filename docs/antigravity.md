@@ -225,13 +225,14 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TURN_TIMEOUT_MS` | `300000` | Full model/preprocessing deadline for each phase, refreshed after each accepted tool-result batch; paused while waiting for client tools |
 | `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
+| `MERIDIAN_AGY_STREAM_HOLD_MS` | `45000` | Milliseconds to hold SSE HTTP `200` before first validated output (max `90000`, `0` disables) |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
-| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last; a current request that alone does not fit returns 400 `prompt is too long`. `0` disables it. |
+| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. `0` disables it. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
-| `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input. |
-| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each experimental replay input; 1–190000. |
-| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total experimental replay inputs including the final request; 1–64. |
+| `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `1000000` | Estimated context safety budget. The validated agy 1.5.17 Gemini window uses 1,000,000 tokens with reserve, and the override accepts 1–1048576. Includes an output reserve. This is not a provider limit or a retention guarantee. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input; only a request whose newest turn or client contract cannot fit one input is split into several inputs without this flag. |
+| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each multi-step input; 1–190000. |
+| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step inputs including the final request; 1–64. |
 
 Verification and model discovery cache only successful results. The verification
 entry records the agy executable and proxy environment fingerprint, so an agy
@@ -253,17 +254,19 @@ shutdown. `spareHits`, `spareMisses`, `spareSpawned`, `spareDiscarded`,
 `spareReaped`, and `sparesIdle` are exposed in health JSON.
 
 The context safety budget is selected by model family before cold replay and
-continuation checks. Gemini models keep the verified 480,000-token safety budget
-derived from the 512K window. `claude-*` uses 200,000 tokens and `gpt-oss-*`
-uses 128,000 tokens as conservative assumptions because the agy 1.5.13 model
-list exposes those families but does not expose their context-window sizes.
-Confirm those two values with agy model metadata or vendor documentation before
-raising them. Unknown families use the existing 480,000-token default. The
-existing `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` override remains the single explicit
-override and applies to every family.
+continuation checks. Validated agy 1.5.17 Gemini models use 1,000,000 tokens
+with a 48,000-token reserve below the reported 1,048,576-token window.
+`claude-*` uses 230,000 tokens and `gpt-oss-*` uses 120,000 tokens. Unknown
+families use the 1,000,000-token default. The existing
+`MERIDIAN_AGY_MAX_CONTEXT_TOKENS` override accepts values through 1,048,576 and
+applies to every family.
 
 Capacity exhaustion returns 429 with `Retry-After`. No unbounded request queue
-is created. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
+is created. Streaming responses also hold committing HTTP `200` for up to
+`MERIDIAN_AGY_STREAM_HOLD_MS` (default 45 s, max 90 s; `0` commits immediately)
+until validated output begins so pre-output failures return real HTTP statuses
+and `Retry-After` to gateways; no `ping` heartbeats are sent while held, and
+failures after commit/timeout are still delivered as SSE `event: error`. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
 Prompts use stdin to avoid OS argument-size limits. Shutdown terminates owned
 process groups and closes the MCP listener. Because child processes are spawned
 detached and receive `--print-timeout` equal to `turnMaxDurationMs` (two hours
@@ -303,9 +306,21 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTim
   native hard output-token cap. Health reports this as `advisory`.
 - CLI-reported terminal permission denial is an error even when terminal status
   says `SUCCESS`. Individual denied tool attempts may be recovered by the CLI. Interrupted or malformed streams never receive a success stop.
-- Usage is accumulated from per-step usage for each HTTP response, avoiding
-  double-counting cumulative CLI conversation totals. The CLI reports uncached input and cached reads separately; Meridian preserves
-  them as `input_tokens` and `cache_read_input_tokens` without subtracting twice.
+- Top-level response `usage` describes the latest parent `agent_response` model
+  call consumed by that response, rather than summing multi-call turns. One
+  response can contain several model calls, for example when a large tool
+  result makes the model read a spilled result file first. Anthropic's
+  convention sums those calls at the top level. Meridian reports the latest
+  parent call instead because clients such as OpenCode read top-level usage as
+  context size, and a sum doubled it; child `tool`/`subagent` usage frames do
+  not overwrite it. A response in the same turn that consumes no parent call of
+  its own (such as a queued tool call delivered separately or an early stop
+  sequence) repeats the latest parent call from that turn, while a new warm
+  turn or fresh run with no reported parent call reports zeros. Meridian
+  telemetry keeps spend: each request records the sum of consumed emitted model
+  calls plus any emitted history priming usage. The CLI reports uncached input
+  and cached reads separately; Meridian preserves them as `input_tokens` and
+  `cache_read_input_tokens` without subtracting twice.
 - Fresh replay, full native prompt inheritance and account quotas can make
   this less efficient than Claude's existing resume implementation.
 
@@ -630,9 +645,10 @@ account credentials, and allow at most three redirects and 6 MiB per image.
 The existing 8 MiB request limit includes base64 bytes. Meridian validates the
 encoding and media signature, writes the supplied bytes into its private turn
 workspace, and replaces them with attachment references in the CLI prompt.
-Only exact generated attachment paths are allowed through `view_file`; no
-caller filesystem path is read by Meridian. Files disappear when the turn
-process exits. The CLI can retain its own conversation records as usual.
+Only exact generated attachment paths are allowed through the native viewer.
+agy 1.5 uses `read_file` with `Path`. Older viewer requests use `view_file`
+with `AbsolutePath`. Files disappear when the turn process exits. The CLI can
+retain its own conversation records as usual.
 Actual Pi/OpenCode attachment and read-tool flows have been verified with PNGs;
 other accepted formats still depend on the selected model's vision support.
 
@@ -685,11 +701,46 @@ and a multi-megabyte image request through production Node and live CLI vision.
 ## Warm context and cold replay
 
 Matching live conversations already submit only the new input. The per-step
-and context budgets bound how far that reuse can grow. On context exhaustion,
+and context budgets bound how far that reuse can grow. The context budget uses
+the larger of Meridian's own input estimate and the latest model call agy
+reported, including its cache reads, so agy's system prompt and native file
+reads count too. Tool results accepted after Meridian's latest prompt to agy stay charged on
+top of that call until a later reported call covers them (see the backend
+[spec](../src/proxy/backends/SPEC.md#input-and-context-budgets)). On context
+exhaustion,
 the next ordinary continuation starts a fresh trimmed conversation, which can
 then reuse its process again. A cold replay can shorten or omit older completed
 turns. The latest user instruction and complete retained tool pairs are kept.
-If the latest content still cannot fit, the request fails explicitly.
+
+When even the newest turn cannot fit one input, Meridian splits the request
+across several inputs in the same agy process instead of failing. This applies
+to new, restored and warm conversations. Completed history goes in its own
+inputs, as with optional chunking. Then, only as far as needed, the client's
+tool definitions, its system text and the largest text blocks of the current
+user message move verbatim into labeled earlier inputs. Each such input asks the
+model to store the text and reply ACK. The final input keeps the start and end
+of each moved text beside a marker that names its parts (shorter, or the marker
+alone, when the final input is still too large; each shorter size replans from
+the start), and asks the model to act on the complete request. Client
+`system`-role steering messages are never moved or split: every turn that
+contains steering stays whole and verbatim in the final input, in conversation
+order, wherever it appears. Text Meridian renders for an image, document or
+media attachment does not count as the user's typed request. Tools stay disabled until the final input, and the
+ACK replies are not part of the client answer. Because a moved request part is
+live text, the model may try a tool while it loads; Meridian denies the attempt
+and continues, and the final input tells the model that tools are now available.
+An attempt while old history loads still fails the request. Nothing runs before
+the final input in either case. Tool calls, tool results and
+steering are never split: a newest turn whose tool results alone exceed one
+input, steering too large for the final input, an oversized pending
+tool-result batch, structured output, and native browser/subagent grants still
+fail with 400 `prompt is too long`. The split uses
+the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOKENS`,
+`MERIDIAN_AGY_HISTORY_MAX_STEPS` and context limits; a plan over any of them
+fails before the model starts, and its error lists the sizes of the tool
+definitions, system text, messages and any steering. A single-input cold trim
+never drops steering that follows the user's typed request; when keeping it
+does not fit, the request goes to the split instead.
 The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
 overestimating many dense CJK inputs. With the default settings, a CJK-only input
 around 54 KB may now need splitting even though it fit the older byte guard.
@@ -703,7 +754,10 @@ telemetry. Structured output or native browser/subagent grants use one bounded
 cold input. Dense histories with tools have encountered native subscriber lag
 even when each planned step fits, so chunking remains opt-in.
 The final input explicitly includes the most recent user goal when the last
-unit is only a tool result. Plans exceeding the step count or an indivisible
+unit has no typed request of its own and either carries tool results or
+attachments or follows a goal that has no assistant answer yet; it also keeps
+every steering turn. The client images in the planned messages count against
+the context budget. Plans exceeding the step count or an indivisible
 unit's input budget fail before starting the model.
 
 ## What the remaining limits mean

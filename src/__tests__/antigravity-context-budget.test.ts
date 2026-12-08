@@ -6,8 +6,9 @@ import { fileURLToPath } from "node:url"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { agPromptContextKey, blocks, parseAgRequest, renderAgDeltaPrompt, renderAgPrompt, type AgMessage } from "../proxy/backends/antigravityProtocol"
-import { estimateAgTextTokens } from "../proxy/backends/antigravityTokens"
+import { estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
+import { agNativeTools } from "../proxy/backends/antigravityNative"
 
 const executable = fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url))
 const cleanup: (() => Promise<void>)[] = []
@@ -19,6 +20,8 @@ afterEach(async () => {
     else process.env[key] = saved[key]
   }
 })
+const budgetImage = { type: "image", source: { type: "base64", media_type: "image/png",
+  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=" } } as const
 const tools = [{ name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }]
 const text = (content: string): AgMessage => ({ role: "user", content })
 const assistant = (content: string): AgMessage => ({ role: "assistant", content })
@@ -37,15 +40,15 @@ function expectPairs(messages: AgMessage[]) {
   expect(pending.size).toBe(0)
 }
 
-async function fixture(priming?: string, persist = false) {
+async function fixture(priming?: string, persist = false, options: { allowNativeSubagents?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "agy-context-budget-"))
   const path = join(directory, "steps.jsonl")
-  const runtime = new AntigravityRuntime({ executable, allowToolBridge: true, turnTimeoutMs: 5000, statePath: persist ? join(directory, "state.sqlite") : undefined })
+  const runtime = new AntigravityRuntime({ executable, allowToolBridge: true, turnTimeoutMs: 5000, statePath: persist ? join(directory, "state.sqlite") : undefined, ...options })
   runtime.childEnv.AGY_FIXTURE_CONTEXT_LOG = path
   if (priming) runtime.childEnv.AGY_FIXTURE_CONTEXT_PRIMING = priming
   const backend = createAntigravityServer({ ...DEFAULT_PROXY_CONFIG, backend: "antigravity" }, runtime)
   cleanup.push(backend.closeBackend, () => rm(directory, { recursive: true, force: true }))
-  const send = (messages: AgMessage[], overrides: Record<string, unknown> = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
+  const send = (messages: unknown[], overrides: Record<string, unknown> = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
     method: "POST", body: JSON.stringify({ model: "fixture-model", tools, max_tokens: 128, messages, ...overrides }),
   }))
   const steps = async (): Promise<{ pid: number; prompt: string }[]> => {
@@ -103,7 +106,9 @@ describe("Antigravity context budgeting", () => {
     const frames = await steps()
     expect(frames).toHaveLength(7)
     expect(frames[0]!.pid).toBe(frames[1]!.pid)
+    expect(frames[0]!.prompt).toContain("The JSON below is the client's conversation history.")
     expect(unpack(frames[1]!.prompt)).toHaveLength(1)
+    expect(frames[1]!.prompt).toContain("Continue serving the same client through Meridian.")
     expect(frames[5]!.pid).not.toBe(frames[0]!.pid)
     expect(frames[6]!.pid).toBe(frames[5]!.pid)
     expect(unpack(frames[6]!.prompt)).toEqual([{ role: "user", content: [{ type: "text", text: "SKIP_TOOLS tiny continuation" }] }])
@@ -141,6 +146,131 @@ describe("Antigravity context budgeting", () => {
     expect(final[0]).toEqual({ role: "user", content: [{ type: "text", text: "CURRENT_GOAL" }] })
     expect(frames.at(-1)!.prompt).toContain("tool_11")
     expectPairs(final)
+  })
+
+  it("keeps the chunked-history error instead of trimming when neither chunking nor the split fits", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    process.env.MERIDIAN_AGY_HISTORY_MAX_STEPS = "2"
+    const { send, steps } = await fixture()
+    const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
+    expect(result.status).toBe(400)
+    expect(await result.text()).toContain("cold history replay exceeds 2 input steps")
+    expect(await steps()).toHaveLength(0)
+  })
+
+  it("counts client images against the context budget before loading chunked history", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "40000"
+    process.env.MERIDIAN_AGY_MAX_STEP_TOKENS = "10000"
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=" } }
+    const conversation = (images: number) => [text("EARLIEST"), ...historicalPairs(4, "x".repeat(30000)), assistant("Done"),
+      { role: "user", content: [{ type: "text", text: "see these" }, ...Array.from({ length: images }, () => image)] }, assistant("Seen"), text("SKIP_TOOLS CURRENT_TAIL")]
+    // Text alone fits the 40,000-token budget as chunked history; eight images (8 x 1,568 tokens) do not.
+    const control = await fixture()
+    expect((await control.send(conversation(0))).status).toBe(200)
+    expect((await control.steps()).length).toBeGreaterThan(1)
+    const { send, steps } = await fixture()
+    const imageResult = await send(conversation(8))
+    expect(imageResult.status).toBe(400)
+    expect(await imageResult.text()).toContain("context budget")
+    expect((await steps()).length).toBeGreaterThan(0)
+  })
+
+  it("keeps synthetic steering from a historical unit out of every chunked history step", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const { send, steps } = await fixture()
+    const result = await send([text("EARLIEST"), { role: "system", content: "STEERING_MID keep answers short" }, ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
+    expect(result.status).toBe(200)
+    const frames = await steps()
+    const loading = frames.slice(0, -1)
+    expect(loading.length).toBeGreaterThan(0)
+    for (const frame of loading) expect(frame.prompt).toStartWith("History loading step.")
+    expect(frames.some(frame => frame.prompt.includes("STEERING_MID"))).toBe(true)
+    expect(frames.at(-1)!.prompt).toContain("CURRENT_TAIL")
+  })
+
+  it("splits the current request when the chunked final step alone is too large", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const { send, steps } = await fixture()
+    const message = "SKIP_TOOLS CHUNKED_HEAD " + "x".repeat(400000) + " CHUNKED_TAIL"
+    const result = await send([text("EARLIEST"), ...historicalPairs(2, "x".repeat(24000)), assistant("Done"), text(message)])
+    expect(result.status).toBe(200)
+    const prompts = (await steps()).map(frame => frame.prompt)
+    expect(prompts.some(prompt => prompt.includes("Current request part"))).toBe(true)
+    expect(prompts.at(-1)!).toContain("Current request part")
+    expect(prompts.join("\n")).toContain("CHUNKED_HEAD")
+    expect(prompts.join("\n")).toContain("CHUNKED_TAIL")
+    expect(prompts.join("\n")).not.toContain("omitted by Meridian")
+  })
+
+  it("reserves image tokens in the cold-trim budget", async () => {
+    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "16000"
+    process.env.MERIDIAN_AGY_MAX_STEP_TOKENS = "10000"
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=" } }
+    const { send, steps } = await fixture()
+    // The text alone fits one 10,000-token step; with six images (6 x 1,568 tokens) it no longer fits the 16,000-token context.
+    const result = await send([text("EARLIEST"), ...historicalPairs(4, "x".repeat(6000)), assistant("Done"),
+      { role: "user", content: [{ type: "text", text: "see these" }, ...Array.from({ length: 6 }, () => image)] }, assistant("Seen"), text("SKIP_TOOLS CURRENT_TAIL")])
+    expect(result.status).toBe(400)
+    expect(await result.text()).toContain("context budget")
+    expect(await steps()).toHaveLength(0)
+  })
+
+  it("checks warmed image attachments as rendered and replays fresh when they exceed the estimate", async () => {
+    const { send, steps, runtime } = await fixture()
+    const first = text("SKIP_TOOLS FIRST")
+    const response = await send([first])
+    expect(response.status).toBe(200)
+    const answer = await response.json() as { content: { text: string }[] }
+    const next: AgMessage = { role: "user", content: [{ type: "text", text: "SKIP_TOOLS NEXT" }, budgetImage, budgetImage] }
+    const raw = parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] })
+    const firstPrompt = (await steps())[0]!.prompt
+    const priorInput = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
+    const roughDelta = estimateAgTokens(raw, true).input_tokens
+    runtime.historyLimits.contextBudget = () => priorInput + 10 + roughDelta + 128 + 32
+
+    // The placeholder estimate fits; the rendered attachment paths do not.
+    expect((await send([first, assistant(answer.content[0]!.text), next])).status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).toBe(frames[0]!.pid)
+    expect(runtime.reused).toBe(1)
+    expect(runtime.failed).toBe(0)
+  })
+
+  it("retains previously written image costs when checking warm context", async () => {
+    const { send, steps, runtime } = await fixture()
+    const first: AgMessage = { role: "user", content: [{ type: "text", text: "SKIP_TOOLS FIRST" }, budgetImage, budgetImage] }
+    const response = await send([first])
+    expect(response.status).toBe(200)
+    const answer = await response.json() as { content: { text: string }[] }
+    const firstPrompt = (await steps())[0]!.prompt
+    const priorText = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
+    runtime.historyLimits.contextBudget = () => priorText + 2000
+
+    const overBudget = await send([first, assistant(answer.content[0]!.text), text("SKIP_TOOLS NEXT")])
+    expect(overBudget.status).toBe(400)
+    expect(runtime.reused).toBe(0)
+    expect(await steps()).toHaveLength(1)
+  })
+
+  it("charges images in a live tool result before sending the batch", async () => {
+    const { send, steps, runtime } = await fixture()
+    const first = text("Look up the value")
+    const response = await send([first])
+    expect(response.status).toBe(200)
+    const answer = await response.json() as { content: ReturnType<typeof blocks> }
+    const call = answer.content.find(block => block.type === "tool_use")
+    expect(call?.type).toBe("tool_use")
+    if (call?.type !== "tool_use") throw new Error("Fixture did not return its lookup call")
+    const firstPrompt = (await steps())[0]!.prompt
+    const priorText = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
+    runtime.historyLimits.contextBudget = () => priorText + 1500
+
+    const overBudget = await send([first, { role: "assistant", content: answer.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: [budgetImage] }] }])
+    expect(overBudget.status).toBe(400)
+    expect(await overBudget.text()).toContain("new input exceeds the estimated Antigravity context budget")
   })
 
   for (const mode of ["rpc", "tool-frame", "no-marker"] as const) {
@@ -218,7 +348,7 @@ describe("Antigravity context budgeting", () => {
     ]
     for (const size of [60000, 250000]) {
       const { send, steps } = await fixture()
-      const latest = { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: "latest", content: "N".repeat(size) }] }
+      const latest = { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: "latest", content: "N".repeat(Math.floor(size / 2)) + `MID-${size}` + "N".repeat(Math.ceil(size / 2)) }] }
       const request = { model: "fixture-model", system: "S".repeat(30000), tools: [largeTool], messages: [...baseMessages, latest], stream: false }
       expect(Buffer.byteLength(renderAgPrompt(request)) > 150620).toBe(true)
       const before = (await steps()).length
@@ -229,7 +359,7 @@ describe("Antigravity context budgeting", () => {
       expect(frames.every(frame => Buffer.byteLength(frame.prompt) <= 180000)).toBe(true)
       const joined = frames.map(frame => frame.prompt).join("\n")
       expect(joined).toContain("U".repeat(30000))
-      expect((joined.match(/N/g) ?? []).length).toBeGreaterThan(size - 1000)
+      expect(joined).toContain(`MID-${size}`)
       expect(joined).not.toContain("omitted by Meridian")
     }
   })
@@ -251,6 +381,25 @@ describe("Antigravity context budgeting", () => {
     expect(response.status).toBe(200)
     expect((await steps()).length).toBeGreaterThan(1)
     expect((await steps()).every(frame => Buffer.byteLength(frame.prompt) <= 150620)).toBe(true)
+  })
+})
+
+describe("Antigravity latest response usage", () => {
+  it("reports the latest parent call to the client while telemetry sums all calls", async () => {
+    const first = await fixture()
+    const response = await first.send([text("TWO_MODEL_CALLS SUBAGENT_SMALL_USAGE")], { tools: [] })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      usage: { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 },
+    })
+    expect(first.runtime.requests[0]).toMatchObject({ inputTokens: 4175, outputTokens: 27, cacheReadTokens: 542 })
+
+    const second = await fixture()
+    const streamed = await second.send([text("TWO_MODEL_CALLS SUBAGENT_SMALL_USAGE")], { tools: [], stream: true })
+    expect(streamed.status).toBe(200)
+    const events = (await streamed.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
+    expect(events.find(event => event.type === "message_delta")?.usage).toEqual({ input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 })
+    expect(second.runtime.requests[0]).toMatchObject({ inputTokens: 4175, outputTokens: 27, cacheReadTokens: 542 })
   })
 })
 

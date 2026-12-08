@@ -394,16 +394,16 @@ describe('Antigravity multi-byte split search regression and byte-identity', () 
       '400kTool.latest': [
         '81659a14184b40d7ad820d2a263747e94956da5fa94c5b739f029e564c014ecd',
         '398b6ab53c945ae99fafc6e302045931e6b8ea4a2cd29bd41429d3e93cf753b8',
-        '1002df5ad31167be6465c554a0950de0deb85710b54529fc677d1acde8727051',
+        'a7a4881f78e94d74dd8c3aa778c21c196ab21fa7773eedbe2776548f2a274649',
       ],
       'asciiRepro.latest': [
-        'fdb0f15d4834b341e279a2db2a918f623c5a623d50578dfb0648a4edfe0f2284',
-        '3a587170645a2c34219f1acc95fa433a01c4d4badf7837325d3bc9e1cd8624e0',
+        '15df91f5b0fd256e1f44e07b73d32a81860645e771236cc3c6f2603ec1d165fe',
+        '44a94dff1dc5db6aa3b4bab3471bb075633857ce8fea816b9aa61ceb4cc35e5e',
       ],
       'asciiRepro.history': [
         '24eec5fc152a7c8edc46c2cac1e8555b3d355e4ea320ace3fa6730b2bbf42635',
-        '43ddfdca2999e50febadf1def67fa152bb02b2c4aef464c9cd414006305ffc11',
-        '2a05a666201d29fc5ab3c0f227ad1824f7215e69ff32cc6e1e2718fd6935d385',
+        'cccf0d5d964260ba8fa6a56e60d6266c9160dcf5665aa121940f13331dd02b98',
+        'b6823edb8620f13ac81fd38be4410c57e617549755a293a6374398c47ff72b22',
       ],
       'cjkTyped.latest': [
         '54e794460aaf77d84260a73a1d5908c895ac89a32b6311eb90dab179ee7d76e8',
@@ -420,18 +420,18 @@ describe('Antigravity multi-byte split search regression and byte-identity', () 
         '1097c2d68b02c518cdeabd948a83cc1f2ff13ffe04973407280c80deb1f0f543',
         'e660f9955720c39b500bbb6fe6b5b599805523a582ae6c6427ae376d6c5a000c',
         '43617deab4a5aaf95dc457669332330a486acac27b7112d264ed777e777003e9',
-        'e9916190d619dbd8ef4a0f9871c868ed8e5573184e7c22697957c17a6a1b9a86',
+        '26d681a99415e1b7fb1ce0ef1b570d71b797c465911318e8e1b96fd11353672c',
       ],
       'toolsLessLong.latest': [
         '1ace32afbe4f7fba46b5a6c02e9c02f1e204b2e212d6eb85d97ca713da52591b',
         'a99e91098710b14a93e9af90729cabc0a2a341147b49f459c2b8292253c0538e',
-        '6a928108f8235b187874555c6c1c3bbb6919eecb7c84eb2e845f5a6f33be66c9',
+        '3a128b696b0aa130bdfd66ae9e7a8d97a48962f3db2ea89a7f10814fb4bf8ae8',
       ],
       'toolsLessLong.history': [
         '7b2080fb2c802d3ad40f270a811c0bbb1b9b8db9f32e1805118d35564801e808',
         '1ace32afbe4f7fba46b5a6c02e9c02f1e204b2e212d6eb85d97ca713da52591b',
         'a99e91098710b14a93e9af90729cabc0a2a341147b49f459c2b8292253c0538e',
-        '1cc1fd6f6995d812cbe5cd5d2c685fdaff0646f479c332dae60a466e9ff8a850',
+        '9c0b02a98a899dc80ed27ec1b9a587190de469d8594838ee1bb751070b159722',
       ],
     }
 

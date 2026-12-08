@@ -1,4 +1,4 @@
-import { AntigravityError, blocks, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
+import { AntigravityError, agSystemText, availableAgTools, blocks, isAgAttachmentText, isSyntheticSteering, latestTypedRequest, parallelAgTool, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
 import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {
@@ -6,7 +6,7 @@ export interface AgHistoryLimits {
   stepBytes: number
   stepTokens: number
   maxSteps: number
-  contextTokens: number
+  contextBudget: (model: string) => number
 }
 
 /** Largest context window agy 1.5.17 reports for any served model (`agy acp` usage_update `size`). */
@@ -41,12 +41,15 @@ export function agHistoryLimits(env: Record<string, string | undefined> = proces
   }
   const enabled = env.MERIDIAN_AGY_CHUNKED_HISTORY
   if (enabled !== undefined && enabled !== '' && enabled !== '0' && enabled !== '1') throw new Error('MERIDIAN_AGY_CHUNKED_HISTORY must be 0 or 1')
+  const contextTokenOverride = env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS
+    ? integer('MERIDIAN_AGY_MAX_CONTEXT_TOKENS', AG_DEFAULT_CONTEXT_TOKENS, AG_MAX_CONTEXT_TOKENS)
+    : undefined
   return {
     chunked: enabled === '1',
     stepBytes: integer('MERIDIAN_AGY_HISTORY_STEP_BYTES', 180_000, 190_000),
     stepTokens: integer('MERIDIAN_AGY_MAX_STEP_TOKENS', 52_000, 63_000),
     maxSteps: integer('MERIDIAN_AGY_HISTORY_MAX_STEPS', 12, 64),
-    contextTokens: agContextBudget('gemini-default', env),
+    contextBudget: model => contextTokenOverride ?? agContextBudget(model),
   }
 }
 

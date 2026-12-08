@@ -26,6 +26,8 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
     ] }
     const failed = await send({ ...followup, stream: true })
     expect(failed.status).not.toBe(200) // failed before any content: a real status, not a committed stream
+    expect(failed.status).toBe(502) // failed before any content: exact real status, not a committed stream
+    expect(failed.headers.get("content-type")).not.toContain("text/event-stream")
     expect(await failed.text()).toContain("error")
     const retry = await send(followup)
     expect(retry.status).toBe(200)

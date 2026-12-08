@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { afterEach, describe, expect, it } from "bun:test"
 import { fileURLToPath } from "node:url"
-import { createAntigravityServer, shrinkOversizedAgImages } from "../proxy/backends/antigravity"
+import { agStreamHoldMs, createAntigravityServer, shrinkOversizedAgImages } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
@@ -12,7 +12,7 @@ interface TestReply {
   stop_reason: string
   stop_sequence?: string
   content: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>
-  usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number }
+  usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
 }
 async function decode(response: Response): Promise<TestReply> { return await response.json() as TestReply }
 
@@ -28,6 +28,16 @@ function fixture(options = {}) {
 const tool = { name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }
 const initial = (content = "Get receipt") => ({ model: "fixture-model", max_tokens: 100, messages: [{ role: "user", content }], tools: [tool] })
 afterEach(async () => { for (const close of closing.splice(0)) await close() })
+function usageObserver() {
+  const metrics: Array<{ inputTokens: number; outputTokens: number; cacheReadTokens: number }> = []
+  const observed: unknown[] = []
+  const plugin = {
+    name: "usage-capture",
+    onResponse: ({ response }: { response: unknown }) => { observed.push((response as TestReply).usage) },
+    onTelemetry: ({ metric }: { metric: unknown }) => { metrics.push(metric as typeof metrics[number]) },
+  }
+  return { metrics, observed, plugin }
+}
 
 describe("Antigravity request contract", () => {
   it("shrinks oldest inline images with a neutral notice before the body limit", () => {
@@ -309,7 +319,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
       const call = first.content.find((b: { type: string }) => b.type === "tool_use")!
       const parts = [{ type: "text", text: "a".repeat(9000) }, { type: "text", text: "b".repeat(9000) }]
       const answer = await decode(await send({ ...blocksRequest, messages: [...blocksRequest.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: parts, is_error: true }] }] }))
-      expect(answer.content[0]!.text).toBe("FAILED:" + "a".repeat(9000) + "\n" + "b".repeat(9000))
+      expect(answer.content[0]!.text).toBe("FAILED:" + JSON.stringify(parts))
     }
   })
   it("holds MCP until the matching HTTP tool result and preserves is_error", async () => {
@@ -383,12 +393,13 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const answer = await decode(response)
     expect(answer.content.filter(block => block.type === "text").map(block => block.text)).toEqual(["FINAL_AFTER_TOOL_TEXT"])
   })
-  it("splits an oversized live tool continuation before sending it", async () => {
+  it("splits an oversized live tool continuation without losing a middle mark", async () => {
     const { send } = fixture({ reuseConversations: true })
     const request = initial("NEXT_TOOL")
     const first = await decode(await send(request))
     const call = first.content.find(block => block.type === "tool_use")!
-    const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(520000) }] }] })
+    const content = "x".repeat(260000) + "LIVE-MIDDLE-MARK" + "x".repeat(260000)
+    const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }] }] })
     expect(response.status).toBe(200)
   })
   it("preserves UTF-8 tool arguments split across MCP network chunks", async () => {
@@ -417,13 +428,61 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(JSON.parse(answer.content[0]!.text!)).toEqual([{ role: "user", content: [text] }])
     expect(runtime.completed).toBe(1)
   })
+  it("reports the latest model call as response usage and the summed spend as telemetry", async () => {
+    const { metrics, observed, plugin } = usageObserver()
+    const { send } = fixture({ plugins: [plugin] })
+    const latest = { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 }
+    const spend = { inputTokens: 4120, outputTokens: 17, cacheReadTokens: 520 }
+    const answer = await decode(await send({ ...initial("TWO_MODEL_CALLS"), tools: [] }))
+    expect(answer.usage).toEqual(latest) // Not the 4000-token earlier call, nor the sum.
+    expect(observed).toEqual([latest])
+    expect(metrics).toHaveLength(1)
+    expect(metrics[0]).toMatchObject(spend)
+  })
+  for (const prompt of ["INIT_CID SUBAGENT_SMALL_USAGE", "SUBAGENT_SMALL_USAGE"]) it(`ignores non-parent tool, subagent, foreign-conversation, or empty-id usage frames (${prompt.includes("INIT_CID") ? "established parent id" : "unknown parent id"})`, async () => {
+    const { metrics, observed, plugin } = usageObserver()
+    const { send } = fixture({ plugins: [plugin] })
+    const latest = { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 }
+    const answer = await decode(await send({ ...initial(prompt), tools: [] }))
+    expect(answer.usage).toEqual(latest)
+    expect(observed).toEqual([latest])
+    expect(metrics).toHaveLength(1)
+    expect(metrics[0]).toMatchObject({ inputTokens: 175, outputTokens: 20, cacheReadTokens: 42 })
+  })
+  it("resets response usage on a new warm turn and reports zeros when a turn or stop_sequence finishes unreported", async () => {
+    const { metrics, plugin } = usageObserver()
+    const { send, runtime } = fixture({ plugins: [plugin], reuseConversations: true })
+    const first = await decode(await send({ ...initial("SKIP_TOOLS"), tools: [] }))
+    expect(first.usage).toEqual({ input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 })
+    const second = await decode(await send({
+      ...initial(),
+      tools: [],
+      messages: [
+        { role: "user", content: "SKIP_TOOLS" },
+        { role: "assistant", content: first.content },
+        { role: "user", content: "SKIP_TOOLS NO_FINAL_USAGE" },
+      ],
+    }))
+    expect(runtime.reused).toBe(1)
+    expect(second.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+    expect(metrics[1]).toMatchObject({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 })
+    const stopped = await decode(await send({ ...initial("LINGER"), tools: [], stop_sequences: ["AD"] }))
+    expect(stopped.stop_reason).toBe("stop_sequence")
+    expect(stopped.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+  })
   it("serializes a parallel upstream batch into individually correlated client calls", async () => {
-    const { send } = fixture()
+    const { metrics, plugin } = usageObserver()
+    const { send } = fixture({ plugins: [plugin] })
     const request = { ...initial("PARALLEL2"), tool_choice: { type: "auto", disable_parallel_tool_use: true } }
     let messages: unknown[] = request.messages
     for (let i = 0; i < 2; i++) {
       const response = await decode(await send({ ...request, messages }))
       expect(response.stop_reason).toBe("tool_use")
+      // The second queued call arrives without a new model call: it repeats the
+      // latest observed call as context size and charges nothing to telemetry.
+      expect(response.usage).toEqual({ input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+      expect(metrics).toHaveLength(i + 1)
+      expect(metrics[i]).toMatchObject(i === 0 ? { inputTokens: 100, outputTokens: 5 } : { inputTokens: 0, outputTokens: 0 })
       const call = response.content.find((b: { type: string }) => b.type === "tool_use")!
       messages = [...messages, { role: "assistant", content: response.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: `value${i}` }] }]
     }
@@ -459,11 +518,12 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   it("emits complete SSE blocks, usage, and stop events", async () => {
     const { send } = fixture()
-    const response = await send({ ...initial(), tools: [], stream: true })
+    const response = await send({ ...initial("TWO_MODEL_CALLS"), tools: [], stream: true })
     const events = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
     expect(events.map(e => e.type)).toEqual(["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"])
     expect(events[2].delta.text).toBe("READY")
-    expect(events[4].usage.output_tokens).toBe(10)
+    // The latest of two model calls, not their sum.
+    expect(events[4].usage).toEqual({ input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 })
   })
   it("does not report denied actions as a successful response", async () => {
     const { send } = fixture()
@@ -590,9 +650,13 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   it("cancels the subprocess when a streaming reader disconnects", async () => {
     const { send, runtime } = fixture()
+    const previousHold = process.env.MERIDIAN_AGY_STREAM_HOLD_MS
     process.env.MERIDIAN_AGY_STREAM_HOLD_MS = "0" // HANG never produces an event; test the committed stream
     let response: Response
-    try { response = await send({ ...initial("HANG"), tools: [], stream: true }) } finally { delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS }
+    try { response = await send({ ...initial("HANG"), tools: [], stream: true }) } finally {
+      if (previousHold === undefined) delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS
+      else process.env.MERIDIAN_AGY_STREAM_HOLD_MS = previousHold
+    }
     const run = [...runtime.runs.values()][0]!
     const reader = response.body!.getReader()
     await reader.read()
@@ -607,9 +671,10 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   it("splits a current request agy would silently cut short into ordered input steps", async () => {
     const { send } = fixture()
-    const response = await send({ ...initial("a".repeat(200000)), tools: [] })
+    // Structured output keeps the single-input policy, so the default split does not apply.
+    const response = await send({ ...initial("a".repeat(200000)), tools: [], output_config: { format: { type: "json_schema", schema: { type: "object" } } } })
     expect(response.status).toBe(200)
-    expect((await decode(response)).content[0]!.text).toBe("READY")
+    expect((await decode(response)).content[0]!.text).toBe(JSON.stringify({ answer: "READY" }))
   })
   it("delivers an unindexed final text frame after an indexed input marker", async () => {
     const { send } = fixture()
@@ -663,6 +728,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(held.headers.get("retry-after")).toBe("45")
     expect(await held.text()).not.toContain("event: message_stop")
     // With the hold disabled the refusal stays inside the committed stream, as before.
+    const previousHold = process.env.MERIDIAN_AGY_STREAM_HOLD_MS
     process.env.MERIDIAN_AGY_STREAM_HOLD_MS = "0"
     try {
       const committed = await send({ ...initial("RATE_LIMIT"), tools: [], stream: true })
@@ -670,7 +736,10 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
       const stream = await committed.text()
       expect(stream).toContain('"retry_after":45')
       expect(stream).not.toContain("event: message_stop")
-    } finally { delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS }
+    } finally {
+      if (previousHold === undefined) delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS
+      else process.env.MERIDIAN_AGY_STREAM_HOLD_MS = previousHold
+    }
   })
   it("commits the stream at agy's first event and still reports later failures in-stream", async () => {
     const { send } = fixture()
@@ -1068,5 +1137,167 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     expect(runtime.runs.size).toBe(0)
     const native = fixture({ allowNativeSubagents: true })
     expect((await native.send({ ...initial(), meridian_request_id: "native" })).status).toBe(400)
+  })
+  it("parses MERIDIAN_AGY_STREAM_HOLD_MS strictly and caps it at 90 seconds", () => {
+    const previous = process.env.MERIDIAN_AGY_STREAM_HOLD_MS
+    try {
+      const cases: Array<[string | undefined, number]> = [
+        [undefined, 45_000],
+        ["", 45_000],
+        ["   ", 45_000],
+        ["0", 0],
+        [" 0 ", 0],
+        ["500", 500],
+        [" 500 ", 500],
+        ["90000", 90_000],
+        ["120000", 90_000],
+        ["-1", 45_000],
+        ["1.5", 45_000],
+        ["abc", 45_000],
+        ["1e3", 45_000],
+        ["999999999999999999999", 45_000],
+      ]
+      for (const [raw, expected] of cases) {
+        if (raw === undefined) delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS
+        else process.env.MERIDIAN_AGY_STREAM_HOLD_MS = raw
+        expect(agStreamHoldMs()).toBe(expected)
+      }
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS
+      else process.env.MERIDIAN_AGY_STREAM_HOLD_MS = previous
+    }
+  })
+  it("holds streaming HTTP 200 across usage-only, discarded-prose, and pre-output validation failures", async () => {
+    const { send } = fixture()
+    const usageThen429 = await send({ ...initial("USAGE_THEN_RATE_LIMIT"), tools: [], stream: true })
+    expect(usageThen429.status).toBe(429)
+    expect(usageThen429.headers.get("retry-after")).toBe("45")
+    expect(usageThen429.headers.get("content-type")).toContain("application/json")
+    expect(await usageThen429.text()).not.toContain("event: message_stop")
+
+    const forcedMissing = await send({ ...initial("SKIP_TOOLS"), tool_choice: { type: "any" }, stream: true })
+    expect(forcedMissing.status).toBe(502)
+    expect(forcedMissing.headers.get("content-type")).toContain("application/json")
+    expect(await forcedMissing.text()).toContain("required tool call")
+
+    const structuredStop = await send({
+      ...initial(),
+      tools: [],
+      stream: true,
+      stop_sequences: ["READY"],
+      output_config: { format: { type: "json_schema", schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] } } },
+    })
+    expect(structuredStop.status).toBe(422)
+    expect(structuredStop.headers.get("content-type")).toContain("application/json")
+
+    const req1 = { ...initial("PARALLEL2"), tool_choice: { type: "auto", disable_parallel_tool_use: true } }
+    const first = await decode(await send(req1))
+    // Let the second concurrent MCP call enqueue before narrowing tool_choice on continuation.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const excludedTool = await send({
+      ...req1,
+      tool_choice: { type: "none" },
+      stream: true,
+      messages: [
+        ...req1.messages,
+        { role: "assistant", content: first.content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "ok" }] },
+      ],
+    })
+    expect(excludedTool.status).toBe(502)
+    expect(excludedTool.headers.get("content-type")).toContain("application/json")
+    expect(await excludedTool.text()).toContain("excluded by tool_choice")
+
+    const req2 = { ...initial("PARALLEL2"), tools: [tool, { ...tool, name: "other" }], tool_choice: { type: "auto", disable_parallel_tool_use: true } }
+    const firstNamed = await decode(await send(req2))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const mismatchedTool = await send({
+      ...req2,
+      tool_choice: { type: "tool", name: "other" },
+      stream: true,
+      messages: [
+        ...req2.messages,
+        { role: "assistant", content: firstNamed.content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: firstNamed.content[0]!.id, content: "ok" }] },
+      ],
+    })
+    expect(mismatchedTool.status).toBe(502)
+    expect(mismatchedTool.headers.get("content-type")).toContain("application/json")
+    expect(await mismatchedTool.text()).toContain("excluded by tool_choice")
+  })
+  it("commits valid empty streaming completions and enforces hold-timeout and abort lifecycles", async () => {
+    const { send, runtime } = fixture()
+    const empty = await send({ ...initial("EMPTY_SUCCESS"), tools: [], stream: true })
+    expect(empty.status).toBe(200)
+    expect(empty.headers.get("content-type")).toContain("text/event-stream")
+    const emptySse = await empty.text()
+    expect(emptySse).toContain("event: message_start")
+    expect(emptySse).toContain("event: message_delta")
+    expect(emptySse).toContain("event: message_stop")
+    expect(emptySse).not.toContain("event: error")
+
+    const previous = process.env.MERIDIAN_AGY_STREAM_HOLD_MS
+    process.env.MERIDIAN_AGY_STREAM_HOLD_MS = "40"
+    try {
+      const slow = await send({ ...initial("SLOW_RATE_LIMIT"), tools: [], stream: true })
+      expect(slow.status).toBe(200)
+      expect(slow.headers.get("content-type")).toContain("text/event-stream")
+      const slowSse = await slow.text()
+      expect(slowSse).toContain("event: message_start")
+      expect(slowSse).toContain("event: error")
+      expect(slowSse).toContain('"retry_after":45')
+      expect(slowSse).not.toContain("event: message_stop")
+
+      const recordedBefore = runtime.requests.length
+      const timedOut = await send({ ...initial("HANG"), tools: [], stream: true, meridian_request_id: "hold-timeout-cancel" })
+      expect(timedOut.status).toBe(200)
+      const timedOutRun = [...runtime.runs.values()][0]!
+      const reader = timedOut.body!.getReader()
+      const firstChunk = new TextDecoder().decode((await reader.read()).value)
+      expect(firstChunk).toContain("event: message_start")
+      await reader.cancel()
+      await timedOutRun.settled
+      for (let i = 0; i < 40 && runtime.requests.length === recordedBefore; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      await new Promise(resolve => setTimeout(resolve, 15))
+      expect(runtime.runs.size).toBe(0)
+      const retry = await send({ ...initial(), tools: [], meridian_request_id: "hold-timeout-cancel" })
+      expect(retry.status).toBe(200)
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS
+      else process.env.MERIDIAN_AGY_STREAM_HOLD_MS = previous
+    }
+
+    const abortRecordedBefore = runtime.requests.length
+    const controller = new AbortController()
+    const abortedPromise = send({ ...initial("HANG"), tools: [], stream: true, meridian_request_id: "abort-during-hold" }, controller.signal)
+    for (let i = 0; i < 40 && runtime.runs.size === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    const abortRun = [...runtime.runs.values()][0]!
+    controller.abort()
+    const aborted = await abortedPromise
+    expect(aborted.status).toBe(499)
+    await abortRun.settled
+    for (let i = 0; i < 40 && runtime.requests.length === abortRecordedBefore; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect(runtime.runs.size).toBe(0)
+    const afterAbort = await send({ ...initial(), tools: [], meridian_request_id: "abort-during-hold" })
+    expect(afterAbort.status).toBe(200)
+  })
+  it("preserves non-200 status and retry-after on streaming OpenAI endpoints", async () => {
+    const { server } = fixture()
+    const chatRes = await server.app.fetch(new Request("http://local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "fixture-model", stream: true, messages: [{ role: "user", content: "RATE_LIMIT" }] }),
+    }))
+    expect(chatRes.status).toBe(429)
+    expect(chatRes.headers.get("retry-after")).toBe("45")
+    expect(chatRes.headers.get("content-type")).toContain("application/json")
+
+    const respRes = await server.app.fetch(new Request("http://local/v1/responses", {
+      method: "POST",
+      body: JSON.stringify({ model: "fixture-model", stream: true, input: "RATE_LIMIT" }),
+    }))
+    expect(respRes.status).toBe(429)
+    expect(respRes.headers.get("retry-after")).toBe("45")
+    expect(respRes.headers.get("content-type")).toContain("application/json")
   })
 })
