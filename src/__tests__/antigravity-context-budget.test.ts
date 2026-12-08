@@ -109,6 +109,23 @@ describe("Antigravity context budgeting", () => {
     expect(unpack(frames[6]!.prompt)).toEqual([{ role: "user", content: [{ type: "text", text: "SKIP_TOOLS tiny continuation" }] }])
   })
 
+  it("charges the latest reported input before warm continuation admission", async () => {
+    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "16000"
+    const { send, steps } = await fixture()
+    const first = await send([text("SKIP_TOOLS USAGE_15500_0_500")])
+    expect(first.status).toBe(200)
+    const answer = await first.json() as { content: { text: string }[] }
+    const second = await send([
+      text("SKIP_TOOLS USAGE_15500_0_500"),
+      assistant(answer.content[0]!.text),
+      text("SKIP_TOOLS NEXT"),
+    ])
+    expect(second.status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+  })
+
   it("only loads cold history in multiple steps when explicitly enabled", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const { send, steps, runtime } = await fixture()

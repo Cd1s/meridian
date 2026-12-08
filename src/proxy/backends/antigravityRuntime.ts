@@ -421,6 +421,10 @@ export class AntigravityRun {
           const cid = step?.conversation_id ?? event.conversation_id
           const isParentConversation = cid === undefined || (this.conversationId !== undefined && cid === this.conversationId)
           const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
+          if (usage) {
+            this.reportedInput = Math.max(this.reportedInput, usage.input)
+            this.outputTokens += usage.output
+          }
           if (this.loadingHistory) {
             if (step?.step_type === "tool" || step?.step_type === "subagent") {
               // agy can emit a native action frame while priming history. Do not expose or execute it.
