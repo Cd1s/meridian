@@ -93,7 +93,8 @@ async function main(inputPrompt) {
     }
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
-  emit({ event: 'init' })
+  emit({ event: 'init', ...(prompt.includes('INIT_CID') ? { conversation_id: 'parent-conv' } : {}) })
+  if (prompt.includes('EMPTY_CID')) emit({ event: 'step_update', conversation_id: '', step_type: 'user_input', step_index: 0, state: 'DONE' })
   if (prompt.includes('RATE_LIMIT')) return emit({event:'result',result:{status:'ERROR',error:'Quota exhausted; retry in 45 seconds'}})
   if (prompt.includes('HANG')) { setInterval(() => {}, 1000); return }
   if (prompt.includes('MALFORMED')) { console.log('not JSON'); return }
@@ -221,7 +222,9 @@ async function main(inputPrompt) {
   const lastContent = history.at(-1).content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
   const marked = prompt.match(/USAGE_(\d+)_(\d+)_(\d+)/)?.slice(1).map(Number)
-  const report = ([input, cache, output]) => emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
+  const convIdx = args.indexOf('--conversation')
+  const reportCid = prompt.includes('MATCH_ARG_CID') && convIdx >= 0 ? { conversation_id: args[convIdx + 1] } : {}
+  const report = ([input, cache, output]) => emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', ...reportCid, usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
   let answer = replayedResults.length ? replayedResults.map(b => (b.is_error ? 'FAILED:' : '') + b.content).join('|') : 'READY'
   if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {
     report(marked ?? [100, 0, 5])

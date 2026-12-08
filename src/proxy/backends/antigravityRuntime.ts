@@ -183,7 +183,10 @@ export class AntigravityRun {
   constructor(readonly runtime: AntigravityRuntime, readonly request: AgRequest, private readonly restored?: AgNativeSnapshot) {
     this.grammars = new AgGrammars(request, this.attachmentAbort.signal)
     this.continuation = restored ? "restored" : "new"
-    if (restored) this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
+    if (restored) {
+      this.conversationId = restored.conversationId
+      this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
+    }
     this.reusable = runtime.options.reuseConversations !== false && !request.output_config?.format && !request.stop_sequences?.length
     this.history = request.messages
     this.contract = contractKey(request)
@@ -297,7 +300,7 @@ export class AntigravityRun {
   private acceptReplayFrame(event: z.infer<typeof envelope>): boolean {
     const step = event.step_update
     const cid = step?.conversation_id ?? event.result?.conversation_id ?? event.conversation_id
-    if (cid && this.conversationId && cid !== this.conversationId) throw new Error("Antigravity changed conversation during history loading")
+    if (cid !== undefined && this.conversationId && cid !== this.conversationId) throw new Error("Antigravity changed conversation during history loading")
     const index = step?.step_index
     if (step?.step_type === "user_input") {
       if (index === undefined || index <= this.replaySeenIndex) return false

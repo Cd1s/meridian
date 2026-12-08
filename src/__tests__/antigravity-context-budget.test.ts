@@ -212,6 +212,28 @@ describe("Antigravity context budgeting", () => {
     expect((await steps()).length).toBeGreaterThan(1)
   })
 
+  it("keeps restored parent usage when init omits conversation_id", async () => {
+    const { send, runtime } = await fixture(undefined, true)
+    const history = [text("SKIP_TOOLS completed"), assistant("READY")]
+    const native = runtime.nativeSessions!
+    const workspace = await mkdtemp(join(native.directory, "conversation-"))
+    native.save(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages: [...history, text("Next")] }), history, {
+      conversationId: "11111111-1111-4111-8111-111111111111", workspace, count: history.length,
+    })
+    const response = await send([...history, text("SKIP_TOOLS MATCH_ARG_CID USAGE_100_40000_500 SUBAGENT_SMALL_USAGE")])
+    expect(response.status).toBe(200)
+    expect(runtime.restored).toBe(1)
+    expect(await response.json()).toMatchObject({ usage: { input_tokens: 100, output_tokens: 500, cache_read_input_tokens: 40000, cache_creation_input_tokens: 0 } })
+  })
+
+  it("rejects an empty conversation_id during split replay", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    process.env.MERIDIAN_AGY_HISTORY_MAX_STEPS = "64"
+    const { send } = await fixture()
+    const response = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), text("EMPTY_CID INIT_CID CURRENT")])
+    expect(response.status).toBe(502)
+  })
+
   it("loads bounded cold history before splitting an oversized latest request", async () => {
     const { send, steps } = await fixture()
     const history = [text("ORIGINAL_TASK")]
