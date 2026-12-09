@@ -388,12 +388,13 @@ describe("Antigravity context budgeting", () => {
       const response = await send(request.messages, { system: request.system, tools: request.tools, stream: false })
       expect(response.status).toBe(200)
       const frames = (await steps()).slice(before)
-      expect(frames.length).toBeGreaterThanOrEqual(1)
+      expect(frames.length).toBeGreaterThan(1)
       expect(frames.every(frame => Buffer.byteLength(frame.prompt) <= 180000)).toBe(true)
       const joined = frames.map(frame => frame.prompt).join("\n")
       expect(joined).toContain("U".repeat(30000))
-      // #1656 bounds oversized completed history before it reaches an input step.
-      expect(joined).toContain("omitted by Meridian")
+      // fork keeps lossless ordered history fragments, 3eea9301
+      expect(joined).toContain(`MID-${size}`)
+      expect(joined).not.toContain("omitted by Meridian")
     }
   })
 

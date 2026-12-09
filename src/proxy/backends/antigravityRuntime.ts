@@ -302,7 +302,7 @@ export class AntigravityRun {
     const hasLargeToolUse = request.messages.some(message => blocks(message).some(block => block.type === "tool_use" && Buffer.byteLength(JSON.stringify(block.input)) >= 32_000))
     const latestHasText = blocks(request.messages.at(-1)!).some(block => block.type === "text")
     const latestPayloadLarge = agLatestPayloadBytes(request) >= 32_000
-    if (hasToolResults && !contractOversized && !hasLargeToolUse && (!latestHasText || !latestPayloadLarge)) {
+    if (hasToolResults && !contractOversized && !hasLargeToolUse && !latestPayloadLarge) {
       return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
     }
     if (request.messages.length > 1 && (contractOversized || hasToolResults)) {
@@ -921,6 +921,7 @@ export class AntigravityRuntime {
   }
   private readonly interruptedContinuations = new Map<string, number>()
   private readonly interruptedJoins = new Map<string, Promise<void>>()
+  private readonly interruptedClaims = new Set<string>()
   waitForInterruptedContinuation(request: AgRequest): Promise<void> {
     return this.interruptedJoins.get(this.continuationKey(request)) ?? Promise.resolve()
   }
@@ -942,6 +943,13 @@ export class AntigravityRuntime {
     if (this.state.get("interrupted-continuations", key, "")) return true
     const previous = this.continuationKey(request, exactHistoryKey)
     return previous !== key && !!this.state.get("interrupted-continuations", previous, "")
+  }
+  claimInterruptedContinuation(request: AgRequest): (() => void) | undefined {
+    if (!this.canRetryContinuation(request)) return
+    const key = this.continuationKey(request)
+    if (this.interruptedClaims.has(key)) return
+    this.interruptedClaims.add(key)
+    return () => { this.interruptedClaims.delete(key) }
   }
   rememberInterruptedContinuation(request: AgRequest): void {
     const key = this.continuationKey(request), expires = Date.now() + 30 * 60_000

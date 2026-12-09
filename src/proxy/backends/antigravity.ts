@@ -110,6 +110,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     // start competing replays while shutdown or account preflight is pending.
     const claimed = new Set([...results.map(result => result.tool_use_id), ...(previous?.delivered.map(call => call.id) ?? [])])
     for (const id of claimed) runtime.recoveringTools.add(id)
+    let releaseRetry: (() => void) | undefined
     try {
       if (previous) {
         previous.busy = true
@@ -117,6 +118,8 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         await previous.settled
       }
       if (signal.aborted) throw new AntigravityError("Request cancelled", 499, "api_error")
+      releaseRetry = runtime.claimInterruptedContinuation(body)
+      if (runtime.canRetryContinuation(body) && !releaseRetry) throw new AntigravityError("Antigravity tool result retry is already being admitted", 409)
       const run = await runtime.create(body, signal)
       if (previous) run.continuation = reason
       runtime.forgetInterruptedContinuation(body)
@@ -124,6 +127,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       run.busy = true
       return run
     } finally {
+      releaseRetry?.()
       for (const id of claimed) runtime.recoveringTools.delete(id)
     }
   }
@@ -200,8 +204,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     const replayOnly = request.headers.get("x-meridian-replay-only")
     const continuationResults = body.messages.slice(body.messages.findLastIndex(message => message.role === "assistant") + 1).flatMap(blocks).filter(block => block.type === "tool_result")
     const earlySaved = canSaveAnswer ? completedAnswers.get(body, scope, requestId) : undefined
+    await runtime.waitForInterruptedContinuation(body)
     const retryAllowedBeforeWait = runtime.canRetryContinuation(body)
-    if (!earlySaved && continuationResults.some(result => runtime.hasConsumedTool(result.tool_use_id)) && !retryAllowedBeforeWait) throw new AntigravityError("Antigravity tool result was already consumed; append the subsequent assistant response before continuing", 409)
+    const latestMessageHasToolResult = blocks(body.messages.at(-1)!).some(block => block.type === "tool_result")
+    if (!earlySaved && latestMessageHasToolResult && continuationResults.some(result => runtime.hasConsumedTool(result.tool_use_id)) && !retryAllowedBeforeWait) throw new AntigravityError("Antigravity tool result was already consumed; append the subsequent assistant response before continuing", 409)
     if (replayOnly !== null && (replayOnly !== "true" || !requestId || !canSaveAnswer)) throw new AntigravityError("Cache-only recovery requires an identified Anthropic request with native grants disabled")
     if (requestId && !canSaveAnswer) throw new AntigravityError("Identified retries require native browser/subagent grants to be disabled")
     await completedAnswers.wait(body, scope, requestId, request.signal)
@@ -219,7 +225,11 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     try { run = await selectRun(body, request.signal) } catch (error) { release(); throw error }
     let completed = false, cancelledDuringResponse = false
     let completedAnswer: AgCompletedAnswer | undefined
-    const cancel = () => { if (!completed) cancelledDuringResponse = true; if (!completed) run.abort(new AntigravityError("Request cancelled", 499, "api_error")) }
+    const cancel = () => {
+      if (!completed) cancelledDuringResponse = true
+      if (!requestId) completedAnswers.delete(body, scope, requestId)
+      if (!completed) run.abort(new AntigravityError("Request cancelled", 499, "api_error"))
+    }
     request.signal.addEventListener("abort", cancel, { once: true })
     if (request.signal.aborted) cancel()
     const started = Date.now()
@@ -351,7 +361,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           runtime.record(metric)
           await runtime.plugins.observe("onTelemetry", metric, request.signal)
         } finally {
-          if (status === 200 && emittedTool && completedAnswer && canSaveAnswer && !cancelledDuringResponse && requestId && !body.stream) completedAnswers.put(body, scope, completedAnswer, requestId)
+          if (status === 200 && emittedTool && completedAnswer && canSaveAnswer && !cancelledDuringResponse && (!requestId || !body.stream)) completedAnswers.put(body, scope, completedAnswer, requestId)
           completed = true
           run.busy = false
           request.signal.removeEventListener("abort", cancel)

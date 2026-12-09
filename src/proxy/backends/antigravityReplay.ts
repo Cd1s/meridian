@@ -121,6 +121,10 @@ export class AgCompletedAnswers {
     }
     this.store.put(this.key(request, scope, requestId), scope, input, { ...answer })
   }
+  delete(request: AgRequest, scope: string, requestId?: string) {
+    try { this.store.delete(this.key(request, scope, requestId), scope) }
+    catch (error) { if (!(error instanceof AntigravityError) || error.status !== 404) throw error }
+  }
   clear() { this.store.clear() }
 }
 

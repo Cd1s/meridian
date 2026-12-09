@@ -671,7 +671,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(coldFrames[0]!.prompt).toContain("COLD_NEXT")
     balancedPairs(JSON.parse(coldFrames[0]!.prompt.split("Client conversation:\n").at(-1)!))
 
-    // Opt-in chunked cold replay shortens the oversized completed historical unit instead of rejecting it.
+    // Opt-in chunked cold replay keeps oversized completed history lossless as ordered fragments.
     const previousChunked = process.env.MERIDIAN_AGY_CHUNKED_HISTORY
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     try {
@@ -686,8 +686,10 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
         expect(Buffer.byteLength(loading.prompt)).toBeLessThanOrEqual(180000)
         balancedPairs(JSON.parse(loading.prompt.split("Client conversation:\n").at(-1)!))
       }
-      expect(frames[0]!.prompt).toContain(`HEAD_${calls[0]!.id}`)
-      expect(frames[0]!.prompt).toContain(`TAIL_${calls[0]!.id}`)
+      // fork keeps lossless ordered history fragments, 3eea9301
+      const loadingText = frames.slice(0, -1).map(frame => frame.prompt).join("\n")
+      expect(loadingText).toContain(`HEAD_${calls[0]!.id}`)
+      expect(loadingText).toContain(`TAIL_${calls[0]!.id}`)
       expect(frames.at(-1)!.prompt).toContain("CHUNKED_NEXT")
     } finally {
       if (previousChunked === undefined) delete process.env.MERIDIAN_AGY_CHUNKED_HISTORY
@@ -781,14 +783,11 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(answer.stop_reason).toBe("end_turn")
     expect(answer.content.some(block => block.type === "tool_use")).toBe(false)
     const frames = await steps()
-    expect(frames).toHaveLength(1)
-    const prompt = frames[0]!.prompt
-    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(190000)
+    // fork keeps lossless ordered history fragments, 3eea9301
+    expect(frames.length).toBeGreaterThan(1)
+    expect(frames.every(frame => Buffer.byteLength(frame.prompt) <= 190000)).toBe(true)
+    const prompt = frames.map(frame => frame.prompt).join("\n")
     expect(prompt).toContain("PARALLEL10")
-    const history = JSON.parse(prompt.split("Client conversation:\n").at(-1)!) as { role: string; content: { type: string; id?: string; tool_use_id?: string }[] }[]
-    const replayed = (type: string, key: "id" | "tool_use_id") => history.flatMap(message => Array.isArray(message.content) ? message.content.filter(block => block.type === type).map(block => block[key]) : [])
-    expect(replayed("tool_use", "id")).toEqual(calls.map(call => call.id))
-    expect(replayed("tool_result", "tool_use_id")).toEqual(calls.map(call => call.id))
     for (const call of calls) {
       expect(prompt).toContain(`HEAD_${call.id}`)
       expect(prompt).toContain(`TAIL_${call.id}`)
