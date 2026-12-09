@@ -231,8 +231,8 @@ describe("Antigravity context budgeting", () => {
     expect((await send([first, assistant(answer.content[0]!.text), next])).status).toBe(200)
     const frames = await steps()
     expect(frames).toHaveLength(2)
-    expect(frames[1]!.pid).toBe(frames[0]!.pid)
-    expect(runtime.reused).toBe(1)
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+    expect(runtime.reused).toBe(0)
     expect(runtime.failed).toBe(0)
   })
 

@@ -679,6 +679,7 @@ export class AntigravityRun {
   matches(request: AgRequest): boolean {
     return this.reusable && this.toolCalls < 128 && this.idle && !this.stopped && !this.busy && request.messages.length > this.history.length &&
       this.contract === contractKey(request) && historyKey(this.history) === historyKey(request.messages.slice(0, this.history.length)) &&
+      !hasAgImages(request.messages.slice(this.history.length)) &&
       request.messages.slice(this.history.length).every(message => message.role === "user")
   }
   rememberCompleted(): void { this.completedSnapshot = true }
@@ -706,24 +707,29 @@ export class AntigravityRun {
       this.terminal = false; this.idle = false; this.outputBytes = 0
       this.steps = []; this.stepIndex = 0; this.replayInputIndex = undefined; this.replaySeenIndex = -1
       this.latestSplit = false
+      this.replayFinalText = false
+      this.finalStepImageTokens = imageTokens
       const continuationRequest = { ...request, messages: delta }
       const native = agNativeTools(this.runtime.options)
-      const maxTokens = Math.min(this.runtime.historyLimits.stepTokens, this.runtime.contextBudget(request.model) - (request.max_tokens ?? 8192) - 32)
+      const maxTokens = Math.min(this.runtime.historyLimits.stepTokens, this.runtime.historyLimits.contextBudget(request.model) - (request.max_tokens ?? 8192) - 32)
       if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
       const contextKey = agPromptContextKey(request, native)
       const deltaPrompt = contextKey === this.sentContextKey ? renderAgDeltaPrompt(continuationRequest) + this.promptSuffix : undefined
-      const deltaFits = deltaPrompt !== undefined && (!this.runtime.promptBytes || Buffer.byteLength(deltaPrompt) <= this.runtime.promptBytes) && estimateAgTextTokens(deltaPrompt) <= maxTokens
+      const deltaFits = deltaPrompt !== undefined && (!this.runtime.promptBytes || Buffer.byteLength(deltaPrompt) <= this.runtime.promptBytes) && estimateAgTextTokens(deltaPrompt) + imageTokens <= maxTokens
       const context = deltaFits ? { request: continuationRequest, pre: [] as string[] } : this.withClientContext(continuationRequest, this.runtime.promptBytes || this.runtime.historyLimits.stepBytes, maxTokens)
       const renderRequest = context.request
-      const fullPrompt = deltaFits ? deltaPrompt! : renderAgPrompt(renderRequest, native) + this.promptSuffix
+      const fullPrompt = deltaFits ? deltaPrompt! : renderAgPrompt(renderRequest, native, { continuation: true }) + this.promptSuffix
       this.sentContextKey = contextKey
       if ((!this.runtime.promptBytes || Buffer.byteLength(fullPrompt) <= this.runtime.promptBytes) && estimateAgTextTokens(fullPrompt) <= maxTokens) {
         this.steps = [...context.pre, fullPrompt]
       } else {
-        const split = planAgLatestContent(renderRequest, native, this.promptSuffix, this.runtime.promptBytes, maxTokens, this.runtime.contextBudget(request.model), true)
+        const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
+        const remainingContext = this.runtime.historyLimits.contextBudget(request.model) - Math.max(this.writtenTokens, observed) - this.outputTokens - imageTokens
+        const split = planAgLatestContent(renderRequest, native, this.promptSuffix, this.stepBytes, maxTokens, remainingContext, true)
         if (!split) throw new AntigravityError("prompt is too long: live tool continuation could not be split")
         this.steps = [...context.pre, ...split]
       }
+      if (!this.contextFits(stepsTokens(this.steps) + imageTokens, request.max_tokens)) throw new AntigravityError("prompt is too long: live tool continuation exceeds the estimated context budget")
       this.latestSplit = this.steps.length > 1
       if (context.pre.length) {
         this.clientContextLoaded = true
