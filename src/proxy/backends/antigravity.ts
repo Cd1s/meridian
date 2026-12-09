@@ -215,7 +215,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     try { run = await selectRun(body, request.signal) } catch (error) { release(); throw error }
     let completed = false, cancelledDuringResponse = false
     let completedAnswer: AgCompletedAnswer | undefined
-    const cancel = () => { cancelledDuringResponse = true; if (!completed) run.abort(new AntigravityError("Request cancelled", 499, "api_error")) }
+    const cancel = () => { if (!completed) cancelledDuringResponse = true; if (!completed) run.abort(new AntigravityError("Request cancelled", 499, "api_error")) }
     request.signal.addEventListener("abort", cancel, { once: true })
     if (request.signal.aborted) cancel()
     const started = Date.now()
@@ -287,7 +287,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
             // Save the whole validated batch before exposing any client action.
             // If transport loss kills its owner, completed results can use history replay.
             await runtime.plugins.observe("onResponse", { ...base, content, stop_reason: reason, usage: run.latestUsage ?? base.usage }, request.signal)
-            if (requestId) {
+            if (canSaveAnswer && requestId) {
               const output = content.filter(block => block.type === "text" || block.type === "tool_use")
               completedAnswers.put(body, scope, { ...base, content: output, stop_reason: reason, stop_sequence: null, usage: run.latestUsage ?? base.usage }, requestId)
             }
@@ -347,7 +347,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           runtime.record(metric)
           await runtime.plugins.observe("onTelemetry", metric, request.signal)
         } finally {
-          if (status === 200 && emittedTool && completedAnswer && !body.stream) completedAnswers.put(body, scope, completedAnswer, requestId)
+          if (status === 200 && emittedTool && completedAnswer && canSaveAnswer && (!body.stream || !requestId)) completedAnswers.put(body, scope, completedAnswer, requestId)
           completed = true
           run.busy = false
           request.signal.removeEventListener("abort", cancel)
@@ -376,7 +376,6 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     let cancelled = false
     let streamClosed = false
     let streamFinished = false
-    let streamSaved = false
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
     const relay = (event: string, value: unknown) => {
       if (streamClosed || cancelled) return
@@ -435,10 +434,6 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           clearInterval(heartbeat)
           streamFinished = true
           if (!cancelled && !streamClosed && (streamController?.desiredSize ?? 0) > 0) {
-            if (!streamSaved && completedAnswer && !cancelledDuringResponse) {
-              streamSaved = true
-              completedAnswers.put(body, scope, completedAnswer, requestId)
-            }
             streamClosed = true
             streamController?.close()
           }
@@ -448,10 +443,6 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       },
       pull(controller) {
         if (!streamFinished || cancelled || streamClosed) return
-        if (!streamSaved && completedAnswer && !cancelledDuringResponse) {
-          streamSaved = true
-          completedAnswers.put(body, scope, completedAnswer, requestId)
-        }
         streamClosed = true
         try { controller.close() }
         catch (error) { run.abort(error instanceof Error ? error : new Error(String(error))) }

@@ -224,6 +224,15 @@ describe.skipIf(process.platform === 'win32')('Antigravity completed answer HTTP
     expect(runtime.state?.records('completed-answers')).toHaveLength(0)
     expect(runtime.state?.records('responses')).toHaveLength(0)
   })
+  it('does not persist streamed tool batches when OpenAI requests store:false', async () => {
+    const runtime = new AntigravityRuntime({ executable: fileURLToPath(new URL('./fixtures/agy-cli.cjs', import.meta.url)), statePath: join(directory(), 'state.sqlite'), reuseConversations: false, allowToolBridge: true })
+    const server = createAntigravityServer({ ...DEFAULT_PROXY_CONFIG, backend: 'antigravity' }, runtime)
+    cleanup.push(server.closeBackend)
+    const response = await server.app.fetch(new Request('http://local/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'fixture-model', store: false, stream: true, tools: [{ type: 'function', name: 'lookup', parameters: { type: 'object' } }], input: 'lookup' }) }))
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(runtime.state?.records('completed-answers')).toHaveLength(0)
+  })
   it('restores identified tool delivery after restart without starting another CLI', async () => {
     const statePath = join(directory(), 'state.sqlite')
     function backend() {
