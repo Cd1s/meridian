@@ -299,6 +299,12 @@ export class AntigravityRun {
     const rawToolBytes = Buffer.byteLength(JSON.stringify(this.request.tools))
     const contractOversized = rawSystemBytes >= 64_000 || rawToolBytes >= 64_000
     const hasToolResults = request.messages.some(message => blocks(message).some(block => block.type === "tool_result"))
+    const hasLargeToolUse = request.messages.some(message => blocks(message).some(block => block.type === "tool_use" && Buffer.byteLength(JSON.stringify(block.input)) >= 32_000))
+    const latestHasText = blocks(request.messages.at(-1)!).some(block => block.type === "text")
+    const latestPayloadLarge = agLatestPayloadBytes(request) >= 32_000
+    if (hasToolResults && !contractOversized && !hasLargeToolUse && (!latestHasText || !latestPayloadLarge)) {
+      return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
+    }
     if (request.messages.length > 1 && (contractOversized || hasToolResults)) {
       try {
         const historySteps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
