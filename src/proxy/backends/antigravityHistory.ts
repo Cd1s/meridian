@@ -409,7 +409,7 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
     finalSteps = [assertAgStep('The earlier input steps contain completed conversation history. Use it together with the current user goal and latest messages in this final step.\n\n' + renderAgPrompt(finalRequest, native) + suffix, limit, tokenLimit)]
   } catch (error) {
     if (!(error instanceof AntigravityError) || !error.message.startsWith('prompt is too long:')) throw error
-    finalSteps = planAgLatestContent(finalRequest, native, suffix, limit, tokenLimit, undefined, agLatestPayloadBytes(finalRequest) >= 32_000) ?? (() => { throw error })()
+    finalSteps = planAgLatestContent(finalRequest, native, suffix, limit, tokenLimit, undefined, true) ?? (() => { throw error })()
   }
   const steps: string[] = []
   let chunk: AgMessage[] = []

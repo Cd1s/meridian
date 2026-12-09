@@ -397,6 +397,45 @@ describe("Antigravity context budgeting", () => {
     }
   })
 
+  it("keeps newest tool content lossless when cold planning has an oversized contract or history", async () => {
+    process.env.MERIDIAN_AGY_MAX_PROMPT_BYTES = "150620"
+    process.env.MERIDIAN_AGY_HISTORY_MAX_STEPS = "20"
+    const marker = (prefix: string, size: number) => prefix + "A".repeat(Math.max(0, size - prefix.length * 2)) + prefix + "TAIL"
+    const cases: Array<{ name: string; system?: string; messages: AgMessage[] }> = [
+      { name: "system-tool-result", system: "S".repeat(100000), messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "new-1", name: "lookup", input: { query: marker("MIDDLE_TOOL_USE_1", 40000) } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "new-1", content: marker("MIDDLE_TOOL_RESULT_1", 24000) }] },
+      ] },
+      { name: "tool-use-followed-by-text", messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "new-2", name: "lookup", input: { query: marker("MIDDLE_TOOL_USE_2", 200000) } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "new-2", content: "ok" }] },
+      ] },
+      { name: "old-turns-system-results", system: "S".repeat(105000), messages: [
+        ...historicalPairs(20, "old"),
+        { role: "assistant", content: [
+          { type: "tool_use", id: "new-3", name: "lookup", input: { query: "latest" } },
+          { type: "tool_use", id: "new-3b", name: "lookup", input: { query: "latest-b" } },
+          { type: "tool_use", id: "new-3c", name: "lookup", input: { query: "latest-c" } },
+        ] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "new-3", content: marker("MIDDLE_TOOL_RESULT_3", 10000) }, { type: "tool_result", tool_use_id: "new-3b", content: marker("MIDDLE_TOOL_RESULT_3B", 10000) }, { type: "tool_result", tool_use_id: "new-3c", content: marker("MIDDLE_TOOL_RESULT_3C", 10000) }] },
+      ] },
+      { name: "system-goal-result", system: "S".repeat(105000), messages: [
+        text(marker("MIDDLE_GOAL_4", 28000)),
+        { role: "assistant", content: [{ type: "tool_use", id: "new-4", name: "lookup", input: { query: "latest" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "new-4", content: marker("MIDDLE_TOOL_RESULT_4", 28000) }] },
+      ] },
+    ]
+    for (const shape of cases) {
+      const { send, steps } = await fixture()
+      const response = await send(shape.messages, { system: shape.system, tools: [], stream: false })
+      expect(response.status, shape.name).toBe(200)
+      const prompt = (await steps()).map(frame => frame.prompt).join("\n")
+      for (const token of ["MIDDLE_TOOL_USE_1", "MIDDLE_TOOL_RESULT_1", "MIDDLE_TOOL_USE_2", "MIDDLE_TOOL_RESULT_3", "MIDDLE_TOOL_RESULT_3B", "MIDDLE_TOOL_RESULT_3C", "MIDDLE_GOAL_4", "MIDDLE_TOOL_RESULT_4"]) {
+        if (shape.messages.some(message => JSON.stringify(message).includes(token))) expect(prompt, `${shape.name}:${token}`).toContain(token)
+      }
+    }
+  })
+
   it("uses the agy 1.5.13 step limit when the configured limit is still 190000", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "0"
     process.env.MERIDIAN_AGY_MAX_PROMPT_BYTES = "190000"

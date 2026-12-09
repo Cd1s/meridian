@@ -294,6 +294,15 @@ export class AntigravityRun {
       const steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
       if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(steps, imageTokens, request.max_tokens)
     }
+    let historyError: unknown
+    if (request.messages.length > 1) {
+      try {
+        const historySteps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
+        if (historySteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(historySteps, imageTokens, request.max_tokens)
+      } catch (error) {
+        historyError = error
+      }
+    }
     let split: string[] | undefined
     let splitError: unknown
     try {
@@ -302,18 +311,10 @@ export class AntigravityRun {
       splitError = error
     }
     if (split || splitError) {
-      if (request.messages.length > 1) {
-        try {
-          const historySteps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
-          if (historySteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(historySteps, imageTokens, request.max_tokens)
-        } catch (error) {
-          if (!(error instanceof AntigravityError) || !error.message.startsWith("prompt is too long:")) throw error
-          console.error(JSON.stringify({ event: "antigravity.history-replay.failed", error: error.message, messages: request.messages.length }))
-        }
-      }
       if (splitError) throw splitError
-      return split!
+      return this.admitPlannedSteps(split!, imageTokens, request.max_tokens)
     }
+    if (historyError) throw historyError
     if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
     return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
   }
