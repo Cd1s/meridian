@@ -872,8 +872,8 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const { send } = fixture()
     // Structured output keeps the single-input policy, so the default split does not apply.
     const response = await send({ ...initial("a".repeat(200000)), tools: [], output_config: { format: { type: "json_schema", schema: { type: "object" } } } })
-    expect(response.status).toBe(200)
-    expect((await decode(response)).content[0]!.text).toBe(JSON.stringify({ answer: "READY" }))
+    expect(response.status).toBe(400)
+    expect(await response.text()).toContain("single input step")
   })
   it("delivers an unindexed final text frame after an indexed input marker", async () => {
     const { send } = fixture()

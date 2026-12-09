@@ -17,7 +17,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
 import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, blocks, agClientToolCallLimit, agPromptByteLimit, AGY_1513_INPUT_STEP_BYTES, renderAgPrompt, renderAgDeltaPrompt, agPromptContextKey, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
-import { agHistoryLimits, agContextBudget, assertAgStep, agLatestPayloadBytes, planAgHistory, planAgLatestContent, agClientContextRequest, planAgClientContext } from "./antigravityHistory"
+import { agHistoryLimits, assertAgStep, agLatestPayloadBytes, planAgHistory, planAgLatestContent, agClientContextRequest, planAgClientContext } from "./antigravityHistory"
 
 /** Default agy auto-compaction threshold: the whole model window, so the client decides when to compact. */
 export const AG_DEFAULT_AUTO_COMPACT_OVERRIDE = "100%"
@@ -189,11 +189,6 @@ export class AntigravityRun {
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
   private get replayBlocksTools(): boolean { return this.steps.length > 1 && (this.loadingHistory || this.replayInputIndex === undefined) }
-  /** A contract or request loading step carries live client text, so a denied early tool attempt is tolerated instead of aborting. */
-  private get loadingLiveInput(): boolean {
-    const step = this.steps[this.stepIndex]
-    return false
-  }
   historyUsage(): { input: number; output: number; cache: number } {
     const usage = this.primingUsage
     this.primingUsage = { input: 0, output: 0, cache: 0 }
@@ -257,7 +252,7 @@ export class AntigravityRun {
   }
   private plan(request: AgRequest, images = countAgImages(request.messages)): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
-    const tokenLimit = Math.min(limits.stepTokens, this.runtime.contextBudget(request.model) - (request.max_tokens ?? 8192) - 32)
+    const tokenLimit = Math.min(limits.stepTokens, this.runtime.historyLimits.contextBudget(request.model) - (request.max_tokens ?? 8192) - 32)
     const { request: planned, pre } = tokenLimit > 0
       ? this.withClientContext(request, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), tokenLimit)
       : { request, pre: [] as string[] }
@@ -283,7 +278,7 @@ export class AntigravityRun {
     // Images are read later with view_file, so they consume context but not the step's own text limit.
     const singleTokens = Math.min(maxTokens, availableContext - (request.max_tokens ?? 8192) - 32)
     const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined }) + this.promptSuffix
-    const eligible = this.splitEligible(request)
+    const splitAllowed = !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
     if (this.restored) {
       if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return this.admitPlannedSteps([assertAgStep(full, promptBytes, singleTokens)], imageTokens, request.max_tokens)
       const split = planAgLatestContent(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), maxTokens, availableContext - Math.max(this.writtenTokens, this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset) - this.outputTokens, agLatestPayloadBytes(request) >= 32_000)
@@ -291,7 +286,8 @@ export class AntigravityRun {
       this.checkContext(full, request.max_tokens)
       return this.admitPlannedSteps([assertAgStep(full, promptBytes, maxTokens)], imageTokens, request.max_tokens)
     }
-    if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return [full]
+    if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return this.admitPlannedSteps([full], imageTokens, request.max_tokens)
+    if (!splitAllowed) throw new AntigravityError("prompt is too long: structured output and native grants require a single input step")
     if (limits.chunked && !request.output_config?.format &&
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents &&
       estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) {
@@ -318,27 +314,8 @@ export class AntigravityRun {
       if (splitError) throw splitError
       return split!
     }
-    try {
-      if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
-      return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
-    } catch (error) {
-      if (!eligible || !isPromptTooLong(error)) throw error
-      return this.admitSplit(request, maxTokens, images)
-    }
-  }
-  private get stepBytes(): number {
-    const { historyLimits: limits, promptBytes } = this.runtime
-    return Math.min(promptBytes || limits.stepBytes, limits.stepBytes)
-  }
-  /** Split steps for a prepared request, admitted only when they and their images fit the remaining context budget. */
-  private admitSplit(request: AgRequest, tokenLimit: number, images: number, continuation = false): string[] {
-    const steps = planAgLatestContent(request, agNativeTools(this.runtime.options), this.promptSuffix, this.stepBytes, tokenLimit, this.runtime.contextBudget(request.model), continuation)
-    if (!steps || !this.contextFits(stepsTokens(steps) + images * AG_IMAGE_TOKENS, request.max_tokens)) throw new AntigravityError("prompt is too long: split input exceeds the estimated Antigravity context budget")
-    return steps
-  }
-  /** Structured output and native grants keep the single-input policy. */
-  private splitEligible(request: AgRequest): boolean {
-    return !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
+    if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
+    return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
   }
   private contextFits(next: number, output?: number): boolean {
     const local = this.writtenTokens + this.outputTokens
@@ -512,8 +489,7 @@ export class AntigravityRun {
               this.primingUsage.cache += usage.cache
             }
             if (event.event === "result" && event.result) {
-              const deniedEarly = this.loadingLiveInput && this.replayInputIndex !== undefined
-              if (event.result.status !== "SUCCESS" || event.result.error || (event.result.denied_actions?.length && !deniedEarly)) {
+              if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
                 this.abort(classifyAgFailure(event.result.error || "Antigravity history loading failed"))
                 return
               }
@@ -725,7 +701,7 @@ export class AntigravityRun {
       } else {
         const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
         const remainingContext = this.runtime.historyLimits.contextBudget(request.model) - Math.max(this.writtenTokens, observed) - this.outputTokens - imageTokens
-        const split = planAgLatestContent(renderRequest, native, this.promptSuffix, this.stepBytes, maxTokens, remainingContext, true)
+        const split = planAgLatestContent(renderRequest, native, this.promptSuffix, Math.min(this.runtime.promptBytes || this.runtime.historyLimits.stepBytes, this.runtime.historyLimits.stepBytes), maxTokens, remainingContext, true)
         if (!split) throw new AntigravityError("prompt is too long: live tool continuation could not be split")
         this.steps = [...context.pre, ...split]
       }
@@ -1027,7 +1003,6 @@ export class AntigravityRuntime {
   spareDiscarded = 0
   spareReaped = 0
   sparesIdle = 0
-  contextBudget(model: string): number { return agContextBudget(model) }
   maxAttachmentBytes = 32 * 1024 * 1024
   constructor(readonly options: AntigravityOptions = {}) {
 this.plugins = new AgPlugins(options.plugins, options.pluginPaths)

@@ -1,4 +1,4 @@
-import { AntigravityError, agSystemText, availableAgTools, blocks, isAgAttachmentText, isSyntheticSteering, latestTypedRequest, omitAgMessage, parallelAgTool, renderAgPrompt, type AgMessage, type AgOmitKind, type AgRequest } from './antigravityProtocol'
+import { AntigravityError, blocks, omitAgMessage, renderAgPrompt, type AgMessage, type AgOmitKind, type AgRequest } from './antigravityProtocol'
 import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {

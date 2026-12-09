@@ -221,7 +221,6 @@ async function main(inputPrompt) {
   }
   if (prompt.includes('Current request part') && prompt.includes('This is the final part.')) {
     const schemaPath = args.includes('--json-schema') && args[args.indexOf('--json-schema') + 1]
-    if (schemaPath) return emit({ event: 'result', result: { status: 'SUCCESS', structured_output: { answer: 'READY' } } })
     emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'READY' } })
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
