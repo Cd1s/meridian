@@ -198,6 +198,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     const canSaveAnswer = saveCompletedAnswers && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents
     const requestId = saveCompletedAnswers ? agRequestId(body, request.headers) : undefined
     const replayOnly = request.headers.get("x-meridian-replay-only")
+    const continuationResults = body.messages.slice(body.messages.findLastIndex(message => message.role === "assistant") + 1).flatMap(blocks).filter(block => block.type === "tool_result")
+    const earlySaved = canSaveAnswer ? completedAnswers.get(body, scope, requestId) : undefined
+    const retryAllowedBeforeWait = runtime.canRetryContinuation(body)
+    if (!earlySaved && continuationResults.some(result => runtime.hasConsumedTool(result.tool_use_id)) && !retryAllowedBeforeWait) throw new AntigravityError("Antigravity tool result was already consumed; append the subsequent assistant response before continuing", 409)
     if (replayOnly !== null && (replayOnly !== "true" || !requestId || !canSaveAnswer)) throw new AntigravityError("Cache-only recovery requires an identified Anthropic request with native grants disabled")
     if (requestId && !canSaveAnswer) throw new AntigravityError("Identified retries require native browser/subagent grants to be disabled")
     await completedAnswers.wait(body, scope, requestId, request.signal)
@@ -347,7 +351,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           runtime.record(metric)
           await runtime.plugins.observe("onTelemetry", metric, request.signal)
         } finally {
-          if (status === 200 && emittedTool && completedAnswer && canSaveAnswer && (!body.stream || !requestId)) completedAnswers.put(body, scope, completedAnswer, requestId)
+          if (status === 200 && emittedTool && completedAnswer && canSaveAnswer && !cancelledDuringResponse && requestId && !body.stream) completedAnswers.put(body, scope, completedAnswer, requestId)
           completed = true
           run.busy = false
           request.signal.removeEventListener("abort", cancel)
