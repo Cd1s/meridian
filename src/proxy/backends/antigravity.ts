@@ -14,7 +14,7 @@ import type { ProxyConfig, ProxyServer } from "../types"
 import { buildRuntime } from "../buildRuntime"
 import { hasValidApiKey } from "../auth"
 import { headerSettingsResponse, healthHostname } from "../../headerSettings"
-import { AntigravityRuntime, type AntigravityRun, AG_VALIDATED_CLI_VERSION } from "./antigravityRuntime"
+import { AG_VALIDATED_CLI_VERSION, AntigravityRuntime, type AntigravityRun } from "./antigravityRuntime"
 import { AntigravityError, forcedAgTool, toolChoiceInstruction, blocks, contractKey, historyKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
 
 function droppedToolHeaders(names: string[]): Record<string, string> {
