@@ -543,7 +543,7 @@ function omitProtectedUserMessage(message: AgMessage, capBytes = AG_USER_TEXT_CA
   }
   let changed = false
   const content = message.content.map(block => {
-    if (block.type !== 'text') return block
+    if (block.type !== 'text' || isSyntheticSteering(block)) return block
     const text = omitUserText(block.text, capBytes)
     if (text === undefined) return block
     changed = true

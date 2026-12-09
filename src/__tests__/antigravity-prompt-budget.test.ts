@@ -157,6 +157,19 @@ describe("Antigravity prompt byte limit", () => {
     if (prompt !== undefined) expect(prompt).toContain("STEERING_KEEP")
   })
 
+  it("keeps synthetic steering intact while shortening older user text", () => {
+    const steering = "STEERING_SYNTHETIC " + "s".repeat(5000)
+    const request = parseAgRequest({ model: "fixture-model", tools: [], messages: [
+      { role: "user", content: "OLD_USER " + "o".repeat(30000) },
+      { role: "assistant", content: "OLD_ANSWER" },
+      { role: "user", content: "CURRENT_GOAL" },
+      { role: "system", content: steering },
+    ] })
+    const prompt = renderAgColdTrim(request, [], "", { bytes: 9000, tokens: 52000, estimateTokens: estimateAgTextTokens })
+    expect(prompt).toContain("STEERING_SYNTHETIC")
+    expect(prompt).not.toContain("chars omitted by Meridian")
+  })
+
   it("cold trim treats the typed goal, not a following attachment-only message, as the request it never shrinks", () => {
     const goal = "GOAL_MARK " + "g".repeat(3000) + " GOAL_TAIL"
     const request = parseAgRequest({ model: "fixture-model", tools, messages: [

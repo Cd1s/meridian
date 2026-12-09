@@ -304,7 +304,7 @@ function planLatestTail(
     const finalTemplate = promptTemplate(latestFinalPrompt(request, native, suffix, sentinel, total, total, tail), encodedFragment(sentinel))
     if (fitsTemplate(finalTemplate, fragments.at(-1)!, limit, tokenLimit)) {
       const prompts = rebuild(fragments)
-      if (contextTokens !== undefined && prompts.reduce((sum, prompt) => sum + estimateAgTextTokens(prompt) + 32, 0) + 8192 > contextTokens) {
+      if (contextTokens !== undefined && prompts.reduce((sum, prompt) => sum + estimateAgTextTokens(prompt) + 32, 0) + (request.max_tokens ?? 8192) > contextTokens) {
         throw new AntigravityError('prompt is too long: latest request exceeds the estimated context budget; compact the conversation')
       }
       return prompts
