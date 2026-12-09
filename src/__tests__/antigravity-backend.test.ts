@@ -349,6 +349,22 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
       expect(answer.content[0]!.text).toBe("FAILED:" + JSON.stringify(parts))
     }
   })
+  it("keeps Antigravity client tool results lossless when generic result limits are configured", async () => {
+    const previous = process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
+    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "1"
+    try {
+      const { send } = fixture()
+      const request = initial()
+      const first = await decode(await send(request))
+      const call = first.content.find((block: { type: string }) => block.type === "tool_use")!
+      const content = "ANTIGRAVITY_LOSSLESS " + "x".repeat(12000)
+      const answer = await decode(await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }] }] }))
+      expect(answer.content[0]!.text).toBe(content)
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
+      else process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = previous
+    }
+  })
   it("holds MCP until the matching HTTP tool result and preserves is_error", async () => {
     const { send, runtime } = fixture()
     const request = initial()
