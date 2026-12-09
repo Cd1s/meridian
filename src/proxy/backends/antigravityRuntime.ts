@@ -298,7 +298,8 @@ export class AntigravityRun {
     const rawSystemBytes = Buffer.byteLength(typeof this.request.system === "string" ? this.request.system : JSON.stringify(this.request.system ?? ""))
     const rawToolBytes = Buffer.byteLength(JSON.stringify(this.request.tools))
     const contractOversized = rawSystemBytes >= 64_000 || rawToolBytes >= 64_000
-    if (request.messages.length > 1 && contractOversized) {
+    const hasToolResults = request.messages.some(message => blocks(message).some(block => block.type === "tool_result"))
+    if (request.messages.length > 1 && (contractOversized || hasToolResults)) {
       try {
         const historySteps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
         if (historySteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(historySteps, imageTokens, request.max_tokens)
@@ -458,7 +459,7 @@ export class AntigravityRun {
           const raw = JSON.parse(line) as unknown
           const event = envelope.parse(raw)
           const scope = this.textCursor.observe(raw)
-          if (scope.stale) {
+          if (scope.stale && this.loadingHistory) {
             if (event.step_update?.step_type === "agent_response" || event.result?.response) {
               if (!this.loggedIgnoredText) {
                 this.loggedIgnoredText = true
@@ -467,7 +468,7 @@ export class AntigravityRun {
             }
             return
           }
-          const textAllowed = scope.textAllowed || (this.latestSplit && !this.loadingHistory)
+          const textAllowed = scope.textAllowed || !this.loadingHistory
           if (event.event === "init" && event.conversation_id && !this.conversationId) this.conversationId = event.conversation_id
           if (this.steps.length > 1 && !this.acceptReplayFrame(event)) return
           const step = event.step_update
