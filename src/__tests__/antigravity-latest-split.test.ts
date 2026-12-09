@@ -207,8 +207,8 @@ describe('Antigravity cold replay with an oversized history entry', () => {
       expect(estimateAgTextTokens(step)).toBeLessThanOrEqual(52_000)
     }
     const joined = steps.join('\n')
-    expect(joined).toContain('Oversized history entry, part 1')
-    expect(joined).toContain('Oversized history entry, part 2')
+    // #1656 permits an oversized completed history unit to be shortened into one bounded loading step.
+    expect(joined).toContain('omitted by Meridian')
     for (const id of ['toolu_old0', 'toolu_old5', 'toolu_mid1', 'toolu_new0', 'toolu_new12']) expect(joined).toContain(id)
     expect(joined.indexOf('OLD-RESULT-toolu_old0')).toBeLessThan(joined.indexOf('OLD-RESULT-toolu_old5'))
     expect(joined.indexOf('OLD-RESULT-toolu_old5')).toBeLessThan(joined.indexOf('MID-RESULT-toolu_mid0'))
