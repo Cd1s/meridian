@@ -19,8 +19,6 @@ import { z } from "zod"
 import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, blocks, agClientToolCallLimit, agPromptByteLimit, AGY_1513_INPUT_STEP_BYTES, renderAgPrompt, renderAgDeltaPrompt, agPromptContextKey, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, agContextBudget, assertAgStep, agLatestPayloadBytes, planAgHistory, planAgLatestContent, agClientContextRequest, planAgClientContext } from "./antigravityHistory"
 
-/** agy release whose probes, model catalog and context windows this build validates. */
-export const AG_VALIDATED_CLI_VERSION = "1.5.17"
 /** Default agy auto-compaction threshold: the whole model window, so the client decides when to compact. */
 export const AG_DEFAULT_AUTO_COMPACT_OVERRIDE = "100%"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
@@ -257,48 +255,53 @@ export class AntigravityRun {
     if ((!limit || Buffer.byteLength(base) <= limit * 0.9) && estimateAgTextTokens(base) <= tokenLimit * 0.9) return { request, pre: [] }
     return { request: agClientContextRequest(request), pre: planAgClientContext(request, limit, tokenLimit) }
   }
-  private plan(request: AgRequest): string[] {
+  private plan(request: AgRequest, images = countAgImages(request.messages)): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
     const tokenLimit = Math.min(limits.stepTokens, this.runtime.contextBudget(request.model) - (request.max_tokens ?? 8192) - 32)
     const { request: planned, pre } = tokenLimit > 0
       ? this.withClientContext(request, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), tokenLimit)
       : { request, pre: [] as string[] }
-    const steps = this.planSteps(planned)
+    const steps = this.planSteps(planned, images)
     if (pre.length) {
       this.clientContextLoaded = true
       console.error(JSON.stringify({ event: "antigravity.client-context.loaded", steps: pre.length }))
     }
     return [...pre, ...steps]
   }
-  private planSteps(request: AgRequest): string[] {
+  private admitPlannedSteps(steps: string[], imageTokens: number, output?: number): string[] {
+    if (!this.contextFits(stepsTokens(steps) + imageTokens, output)) throw new AntigravityError("prompt is too long: planned input exceeds the estimated Antigravity context budget")
+    return steps
+  }
+  private planSteps(request: AgRequest, images = countAgImages(request.messages)): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
-    const contextTokens = this.runtime.contextBudget(request.model)
+    const contextTokens = this.runtime.historyLimits.contextBudget(request.model)
     const native = agNativeTools(this.runtime.options)
-    const images = countAgImages(request.messages)
-    const maxTokens = Math.min(limits.stepTokens, contextTokens - (request.max_tokens ?? 8192) - 32)
+    const imageTokens = images * AG_IMAGE_TOKENS
+    const availableContext = contextTokens - imageTokens
+    const maxTokens = Math.min(limits.stepTokens, availableContext - (request.max_tokens ?? 8192) - 32)
     if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
     // Images are read later with view_file, so they consume context but not the step's own text limit.
-    const singleTokens = Math.min(maxTokens, contextTokens - (request.max_tokens ?? 8192) - 32 - images * AG_IMAGE_TOKENS)
+    const singleTokens = Math.min(maxTokens, availableContext - (request.max_tokens ?? 8192) - 32)
     const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined }) + this.promptSuffix
     const eligible = this.splitEligible(request)
     if (this.restored) {
-      if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= maxTokens) return [assertAgStep(full, promptBytes, maxTokens)]
-      const split = planAgLatestContent(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), maxTokens, contextTokens - Math.max(this.writtenTokens, this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset) - this.outputTokens, agLatestPayloadBytes(request) >= 32_000)
-      if (split) return split
+      if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return this.admitPlannedSteps([assertAgStep(full, promptBytes, singleTokens)], imageTokens, request.max_tokens)
+      const split = planAgLatestContent(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), maxTokens, availableContext - Math.max(this.writtenTokens, this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset) - this.outputTokens, agLatestPayloadBytes(request) >= 32_000)
+      if (split) return this.admitPlannedSteps(split, imageTokens, request.max_tokens)
       this.checkContext(full, request.max_tokens)
-      return [assertAgStep(full, promptBytes, maxTokens)]
+      return this.admitPlannedSteps([assertAgStep(full, promptBytes, maxTokens)], imageTokens, request.max_tokens)
     }
-    if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= maxTokens) return [full]
+    if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return [full]
     if (limits.chunked && !request.output_config?.format &&
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents &&
-      estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) <= contextTokens) {
+      estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) {
       const steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
-      if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) <= contextTokens) return steps
+      if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(steps, imageTokens, request.max_tokens)
     }
     let split: string[] | undefined
     let splitError: unknown
     try {
-      split = planAgLatestContent(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), maxTokens, contextTokens, agLatestPayloadBytes(request) >= 32_000)
+      split = planAgLatestContent(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), maxTokens, availableContext, agLatestPayloadBytes(request) >= 32_000)
     } catch (error) {
       splitError = error
     }
@@ -306,7 +309,7 @@ export class AntigravityRun {
       if (request.messages.length > 1) {
         try {
           const historySteps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
-          if (historySteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) <= contextTokens) return historySteps
+          if (historySteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(historySteps, imageTokens, request.max_tokens)
         } catch (error) {
           if (!(error instanceof AntigravityError) || !error.message.startsWith("prompt is too long:")) throw error
           console.error(JSON.stringify({ event: "antigravity.history-replay.failed", error: error.message, messages: request.messages.length }))
@@ -317,7 +320,7 @@ export class AntigravityRun {
     }
     try {
       if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
-      return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })]
+      return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
     } catch (error) {
       if (!eligible || !isPromptTooLong(error)) throw error
       return this.admitSplit(request, maxTokens, images)
@@ -418,8 +421,10 @@ export class AntigravityRun {
       await mkdir(join(this.workspace, ".agents"), { recursive: true })
       const tools = [...this.request.tools, ...[parallelAgTool({ ...this.request, tool_choice: { type: "auto" } })].filter(tool => tool !== undefined)]
       this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal, this.runtime.maxAttachmentBytes)
-      const messages = await this.attachments.messages(this.request.messages.slice(this.restored?.count ?? 0))
-      this.steps = this.plan({ ...this.request, messages })
+      const plannedMessages = this.request.messages.slice(this.restored?.count ?? 0)
+      const images = countAgImages(plannedMessages)
+      const messages = await this.attachments.messages(plannedMessages)
+      this.steps = this.plan({ ...this.request, messages }, images)
       this.sentContextKey = agPromptContextKey(this.request, agNativeTools(this.runtime.options))
       this.latestSplit = this.steps.some(step => step.includes("Current request part"))
       this.textCursor.begin(this.steps.length > 1)
