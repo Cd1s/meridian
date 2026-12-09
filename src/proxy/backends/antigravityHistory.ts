@@ -409,7 +409,11 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
     finalSteps = [assertAgStep('The earlier input steps contain completed conversation history. Use it together with the current user goal and latest messages in this final step.\n\n' + renderAgPrompt(finalRequest, native) + suffix, limit, tokenLimit)]
   } catch (error) {
     if (!(error instanceof AntigravityError) || !error.message.startsWith('prompt is too long:')) throw error
-    finalSteps = planAgLatestContent(finalRequest, native, suffix, limit, tokenLimit, undefined, true) ?? (() => { throw error })()
+    const contract = renderAgPrompt({ ...finalRequest, messages: [] }, native) + suffix
+    const currentUnit = renderAgPrompt({ ...finalRequest, messages: last }, native) + suffix
+    const finalPrompt = renderAgPrompt(finalRequest, native) + suffix
+    const forceLatest = agLatestPayloadBytes(finalRequest) >= 32_000 || Buffer.byteLength(contract) > limit || estimateAgTextTokens(contract) > tokenLimit || Buffer.byteLength(currentUnit) > limit || estimateAgTextTokens(currentUnit) > tokenLimit || (goalIndex >= 0 && Buffer.byteLength(finalPrompt) > limit && agLatestPayloadBytes(finalRequest) < 32_000)
+    finalSteps = planAgLatestContent(finalRequest, native, suffix, limit, tokenLimit, undefined, forceLatest) ?? (() => { throw error })()
   }
   const steps: string[] = []
   let chunk: AgMessage[] = []
@@ -418,7 +422,7 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
   let bytes = Buffer.byteLength(prefix) + 2
   let tokens = agTextTokenWeight(prefix) + 0.5
   for (const rawUnit of units) {
-    const { unit, omitted } = fitHistoryUnit(rawUnit, limit, tokenLimit)
+    const { unit, omitted } = maxSteps > 3 ? fitHistoryUnit(rawUnit, limit, tokenLimit) : { unit: rawUnit, omitted: false }
     const serialized = JSON.stringify(unit)
     const unitBytes = Buffer.byteLength(serialized) - 2
     const unitTokens = agTextTokenWeight(serialized) - 0.5

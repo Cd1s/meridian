@@ -295,7 +295,10 @@ export class AntigravityRun {
       if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(steps, imageTokens, request.max_tokens)
     }
     let historyError: unknown
-    if (request.messages.length > 1) {
+    const rawSystemBytes = Buffer.byteLength(typeof this.request.system === "string" ? this.request.system : JSON.stringify(this.request.system ?? ""))
+    const rawToolBytes = Buffer.byteLength(JSON.stringify(this.request.tools))
+    const contractOversized = rawSystemBytes >= 64_000 || rawToolBytes >= 64_000
+    if (request.messages.length > 1 && contractOversized) {
       try {
         const historySteps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
         if (historySteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) return this.admitPlannedSteps(historySteps, imageTokens, request.max_tokens)
