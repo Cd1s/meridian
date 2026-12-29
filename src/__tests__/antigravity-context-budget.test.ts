@@ -774,6 +774,20 @@ describe("Antigravity oversized client context", () => {
     expect((await send(messages, rest)).status).toBe(200)
     expect(await steps()).toHaveLength(1)
   })
+  // The refused production shape: the client puts its dense instructions in the first user message, which is never shrunk.
+  for (const [name, han, inputs] of [["fits one input at the measured weight", 13800, 1], ["still exceeds one input", 23000, 2]] as const) it(`accepts a first tool round whose dense user text ${name}`, async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "0"
+    process.env.MERIDIAN_AGY_MAX_PROMPT_BYTES = "190000"
+    const { send, steps } = await fixture()
+    const { messages, tools } = denseRound(0, 50000)
+    const response = await send([text("GOAL_HEAD" + "\u89c4".repeat(han) + "GOAL_TAIL"), messages[1], { role: "user", content: [{ type: "tool_result", tool_use_id: "round-1", content: "RESULT_MID" + "r".repeat(3000) }] }], { tools })
+    expect(await response.text()).not.toContain("prompt is too long")
+    expect(response.status).toBe(200)
+    const prompts = (await steps()).map(frame => frame.prompt), joined = prompts.join("\n")
+    expect(prompts.length).toBe(inputs)
+    for (const kept of ["GOAL_HEAD", "GOAL_TAIL", "RESULT_MID"]) expect(joined).toContain(kept)
+    expect(joined.match(/\u89c4/g)).toHaveLength(han)
+  })
   for (const [name, han, goal] of [
     // Fits one input only by cutting the newest result: used to lose its middle silently.
     ["nearly fits", 20000, 8000],
