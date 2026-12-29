@@ -957,6 +957,11 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(response.status).toBe(503)
     expect(await response.text()).toContain("Unsupported agy version")
   })
+  for (const version of ["1.5.17", "1.5.27"]) it(`serves requests on agy ${version}`, async () => {
+    const { send, runtime } = fixture()
+    runtime.childEnv.AGY_FIXTURE_VERSION = version
+    expect((await send({ ...initial(), tools: [] })).status).toBe(200)
+  })
   it("classifies quota refusals consistently for JSON and SSE", async () => {
     const { send } = fixture()
     const response = await send({ ...initial("RATE_LIMIT"), tools: [] })

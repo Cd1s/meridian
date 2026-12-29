@@ -31,6 +31,8 @@ import type { ValidateFunction } from "ajv"
 import { AgAttachments } from "./antigravityAttachments"
 import type { AntigravityOptions } from "../types"
 export const AG_VALIDATED_CLI_VERSION = "1.5.27"
+/** Fork: production runs 1.5.17 on Linux arm64. Accept it too, so Meridian and agy never have to change in one step. */
+export const AG_SUPPORTED_CLI_VERSIONS: readonly string[] = [AG_VALIDATED_CLI_VERSION, "1.5.17"]
 
 type AgToolReply = AgResult & { clientMessages?: AgMessage[]; mcpText?: string }
 type AgPendingBatch = {
@@ -1249,7 +1251,7 @@ if (!this.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE) this.childEnv.AGY_CLI_AUTO_COM
     const options = { env: this.childEnv, signal: this.shutdown.signal }
     this.cliVersion = (await readAgProbe(this.executable, "version", options)).trim()
     // Validate the binary before asking it to inspect subscription configuration.
-    if (this.cliVersion !== AG_VALIDATED_CLI_VERSION) throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy ${AG_VALIDATED_CLI_VERSION}. Validate a CLI upgrade before updating the compatibility gate.`)
+    if (!AG_SUPPORTED_CLI_VERSIONS.includes(this.cliVersion)) throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy ${AG_SUPPORTED_CLI_VERSIONS.join(" and ")}. Validate a CLI upgrade before updating the compatibility gate.`)
     const config = await readAgProbe(this.executable, "configuration", options)
     // agy 1.5.5 through 1.5.27 print the effective settings as a TSV block inside `response`,
     // replacing 1.2.7's command.data.config envelope. An explicit `false` credits
