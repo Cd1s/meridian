@@ -694,9 +694,9 @@ export function omitAgMessage(message: AgMessage, kind: AgOmitKind, keep: number
  * arguments and long text before the client's current request; then older tool work and assistant text since it;
  * last, the newest round's tool results and arguments, including tool results sent with the request. The request's
  * own text is never shrunk: when it alone does not fit, the request fails with a 400 prompt-too-long error. Under the
- * limit the prompt is unchanged.
+ * limit the prompt is unchanged. With `keepNewest` the newest round is never shrunk; not fitting is an error.
  */
-export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: string[] = [], suffix = "", limit = agPromptByteLimit()): string {
+export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: string[] = [], suffix = "", limit = agPromptByteLimit(), keepNewest = false): string {
   const started = Date.now()
   let iterations = 0
   const guard = () => {
@@ -717,7 +717,7 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
   const phases: Array<{ at: number[]; kinds: readonly AgOmitKind[]; passes: readonly (readonly [number, number])[] }> = [
     { at: range(0, current), kinds: ["result", "use"], passes: [[300, 2000], [0, 200]] },
     { at: range(current + 1, messages.length).filter(at => !newest.has(at)), kinds: ["result", "use"], passes: [[300, 2000], [0, 200]] },
-    { at: [...newest].sort((a, b) => a - b), kinds: ["result", "use"], passes: [[4000, 10000], [1000, 2500]] },
+    { at: keepNewest ? [] : [...newest].sort((a, b) => a - b), kinds: ["result", "use"], passes: [[4000, 10000], [1000, 2500]] },
     { at: range(0, messages.length).filter(at => messages[at]!.role === "assistant" && !newest.has(at)), kinds: ["text"], passes: [[300, 2000], [0, 200]] },
   ]
   for (const { at, kinds, passes } of phases) for (const [keep, min] of passes) for (const kind of kinds) for (const i of at) {

@@ -406,23 +406,6 @@ describe('Antigravity multi-byte split search regression and byte-identity', () 
         'cccf0d5d964260ba8fa6a56e60d6266c9160dcf5665aa121940f13331dd02b98',
         'b6823edb8620f13ac81fd38be4410c57e617549755a293a6374398c47ff72b22',
       ],
-      'cjkTyped.latest': [
-        '54e794460aaf77d84260a73a1d5908c895ac89a32b6311eb90dab179ee7d76e8',
-        '662e0fa58e9bc847ad3261d2b09c93ef06dee2e6e6e9f86a9417212aa329d560',
-        'c5658bd65e17820d9e2a902d3055fcee3c413fcbf42c7054f5c4fb49cc68b08d',
-        '4feefd4a2c2d6ab28255be49d13fd11a6f5b1237a7cda70b099bf860e0b218dc',
-        '9eef19174bd7be027e89d5958ae563e3196e1e6114e1d7b973a8818e76f48f41',
-        '7ad0832c875ad122ebd1cddb64c9e00ad640d53c0f9c2054241c630eb246d81b',
-        '6d59a39154bb0f0ec4852e2eadfdcb8d030a09a39bf7f77e9b589c3d86ffd9db',
-        '6bc7c271e3529d5ebb731777bc369920b01c5a8d5384485ad12c4e6fdc8d16ee',
-        '4e0286acb221a46b39fe45aaa32c74b63fa3ad7c375f94f35ecc48d01b233e72',
-        '65db3ccbe23caaa3567cab0dba52f71576a64264a875803eda6edd35fde1537a',
-        '2e45618d7d46c49f544e6b4b62cdac9ab166e9e13c1e1e116282fd4be535fa32',
-        '1097c2d68b02c518cdeabd948a83cc1f2ff13ffe04973407280c80deb1f0f543',
-        'e660f9955720c39b500bbb6fe6b5b599805523a582ae6c6427ae376d6c5a000c',
-        '43617deab4a5aaf95dc457669332330a486acac27b7112d264ed777e777003e9',
-        '26d681a99415e1b7fb1ce0ef1b570d71b797c465911318e8e1b96fd11353672c',
-      ],
       'toolsLessLong.latest': [
         '1ace32afbe4f7fba46b5a6c02e9c02f1e204b2e212d6eb85d97ca713da52591b',
         'a99e91098710b14a93e9af90729cabc0a2a341147b49f459c2b8292253c0538e',
@@ -439,7 +422,10 @@ describe('Antigravity multi-byte split search regression and byte-identity', () 
     expect(planAgLatestContent(shape400kTool, [], '', 150_620, STEP_TOKENS, 1_000_000)!.map(sha256)).toEqual(expected['400kTool.latest'])
     expect(planAgLatestContent(shapeAsciiRepro, [], '', 150_620, STEP_TOKENS, 1_000_000, true)!.map(sha256)).toEqual(expected['asciiRepro.latest'])
     expect(planAgHistory(shapeAsciiRepro, [], '', 150_620, 40, STEP_TOKENS).map(sha256)).toEqual(expected['asciiRepro.history'])
-    expect(planAgLatestContent(shapeCjkTyped, [], '', 150_620, STEP_TOKENS, 1_000_000, true)!.map(sha256)).toEqual(expected['cjkTyped.latest'])
+    // 240,000 Han characters at 1.8 tokens need 9 steps (15 at the former 3.0); content stays lossless.
+    const cjkSteps = planAgLatestContent(shapeCjkTyped, [], '', 150_620, STEP_TOKENS, 1_000_000, true)!
+    expect(cjkSteps).toHaveLength(9)
+    reassembleLatestSteps(cjkSteps, shapeCjkTyped.messages)
     expect(planAgLatestContent(shapeToolsLessLong, [], '', 150_620, STEP_TOKENS, 1_000_000)!.map(sha256)).toEqual(expected['toolsLessLong.latest'])
     expect(planAgHistory(shapeToolsLessLong, [], '', 150_620, 40, STEP_TOKENS).map(sha256)).toEqual(expected['toolsLessLong.history'])
   })

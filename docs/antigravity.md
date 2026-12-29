@@ -232,7 +232,7 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | By model | Overrides the estimated context budget for every model on the instance (integer 1–1048576). The estimate reserves output space. Provider limits and retention may differ. |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `100%` | Asks agy to use its full reported model window before auto-compacting. An explicit operator value is passed through unchanged. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | unset | Unset/empty: cold history uses one trimmed input, while an oversized newest turn, contract, or delta uses the lossless multi-step split (`#1649`). Set to `1` to also opt into experimental multi-step cold replay (with lossless split fallback). Set to `0` to explicitly disable both multi-step cold replay and `#1649` splitting, restoring the 1.97.0 single-input cold-trim/400 policy (live MCP tool-result batches remain unaffected). |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | unset | Unset, empty or `0`: cold history uses one trimmed input, while a newest turn, contract, or delta that does not fit uses lossless ordered steps. `1`: also opt into multi-step history loading. In this fork `0` does not disable lossless steps (upstream #1689 differs). |
 | `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each multi-step input; 1–190000. |
 | `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step inputs including the final request; 1–64. |
 
@@ -718,8 +718,7 @@ the next ordinary continuation starts a fresh trimmed conversation, which can
 then reuse its process again. A cold replay can shorten or omit older completed
 turns. The latest user instruction and complete retained tool pairs are kept.
 
-When even the newest turn cannot fit one input (and `MERIDIAN_AGY_CHUNKED_HISTORY`
-is not explicitly set to `0`), Meridian splits the request
+When even the newest turn cannot fit one input, Meridian splits the request
 across several inputs in the same agy process instead of failing. This applies
 to new, restored and warm conversations. Completed history goes in its own
 inputs, as with optional chunking. Then, only as far as needed, the client's
@@ -756,20 +755,15 @@ The split uses the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOK
 fails before the model starts, and its error lists the sizes of the tool
 definitions, system text, messages and any steering. A single-input cold trim
 never drops steering that follows the user's typed request; when keeping it
-does not fit, the request goes to the split instead (or returns 400 if
-`MERIDIAN_AGY_CHUNKED_HISTORY=0`).
-Setting `MERIDIAN_AGY_CHUNKED_HISTORY=0` explicitly differs from leaving it
-unset: unset keeps `#1649`'s lossless multi-step split enabled for oversized
-newest turns, contracts, and warm/restored deltas, whereas `0` disables both
-opt-in chunked history and `#1649` splitting, restoring the 1.97.0 single-step
-cold-trim behavior (warm-overflow deltas retire the warm process and fall back
-to a single trimmed cold input; unsplittable newest turns or deltas return 400
-`prompt is too long`). Live client tool-result batches continue traveling over
-MCP replies/spill files regardless of this flag.
+does not fit, the request goes to the split instead. Cold trim never cuts the
+newest tool round while ordered steps can still deliver it whole.
+In this fork `MERIDIAN_AGY_CHUNKED_HISTORY=0` equals unset; it never disables the
+lossless split (upstream #1689 differs).
 The step estimate charges ASCII at `bytes / 4` (`0.25` tokens/char), 2-byte
 UTF-8 code points (`U+0080`–`U+07FF`: Latin Extended, Greek, Cyrillic,
 Armenian, Hebrew, Arabic, etc.) at `0.75` tokens/char (`0.375` per byte), and
-3+/4-byte UTF-8 code points (CJK, emoji, etc.) at `1` token per UTF-8 byte,
+3-byte code points (CJK, kana, Hangul, Thai) at `1.8` tokens/char and 4-byte
+code points (emoji) at `1` token per UTF-8 byte,
 avoiding the former 2-token/char overestimate on Cyrillic while keeping a
 conservative allowance for dense CJK/emoji and an empirical safety margin across the measured Arabic/Hebrew prose samples (the estimate is not a strict upper bound for arbitrary input). With the
 default settings, a CJK-only input
@@ -909,7 +903,8 @@ returns the same explicitly labeled estimate.
 `x-meridian-token-count: estimate` header and an `estimation` object. It uses
 an estimate of ASCII bytes divided by four, `0.75` tokens per 2-byte UTF-8
 code point (`U+0080`–`U+07FF`, e.g. Cyrillic, Greek, Arabic, Hebrew, Latin
-Extended), one token per 3+/4-byte UTF-8 byte (CJK, emoji, etc.), and images. Hidden CLI context and
+Extended), `1.8` tokens per 3-byte code point (CJK, Thai), one token per byte of 4-byte
+code points (emoji), and images. Hidden CLI context and
 unprocessed PDF/audio/video contents are excluded and explicitly counted in
 `excluded_unprocessed_media`. It performs no fetching, rendering, transcription
 or model call. It is neither an exact tokenizer nor an upper-bound quota estimate.

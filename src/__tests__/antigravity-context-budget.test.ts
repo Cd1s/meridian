@@ -290,7 +290,7 @@ describe("Antigravity context budgeting", () => {
   it("splits a dense warm input that fits the byte guard but exceeds the step estimate", async () => {
     const { send, steps } = await fixture()
     expect((await send([text("SKIP_TOOLS first")])).status).toBe(200)
-    const result = await send([text("SKIP_TOOLS first"), assistant("READY"), text("\u6f22".repeat(20000))])
+    const result = await send([text("SKIP_TOOLS first"), assistant("READY"), text("\u6f22".repeat(32000))])
     expect(result.status).toBe(200)
     expect((await steps()).length).toBeGreaterThan(2)
   })
@@ -351,7 +351,7 @@ describe("Antigravity context budgeting", () => {
     native.save(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages: [...history, text("Next")] }), history, {
       conversationId: "11111111-1111-4111-8111-111111111111", workspace, count: history.length,
     })
-    const response = await send([...history, text("\u6f22".repeat(20000))])
+    const response = await send([...history, text("\u6f22".repeat(32000))])
     expect(response.status).toBe(200)
     expect(runtime.restored).toBe(1)
     expect((await response.json() as { content: unknown[] }).content).toHaveLength(1)
@@ -756,13 +756,13 @@ describe("Antigravity oversized client context", () => {
   })
 
   // Production 2026-12: a 104 KB first tool round with Chinese client instructions was refused at about 1/40 of the window.
-  const denseRound = (han: number, ascii: number) => ({
+  const denseRound = (han: number, ascii: number, goal = 4000) => ({
     system: "\u89c4".repeat(han),
     tools: [{ name: "lookup", description: "D".repeat(ascii), input_schema: { type: "object", properties: { key: { type: "string" } } } }],
     messages: [
-      text("GOAL_HEAD " + "g".repeat(4000)),
+      text("GOAL_HEAD " + "g".repeat(goal)),
       { role: "assistant" as const, content: [{ type: "tool_use" as const, id: "round-1", name: "lookup", input: { key: "k" } }] },
-      { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: "round-1", content: "r".repeat(12000) + "RESULT_MID" + "r".repeat(12000) }] },
+      { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: "round-1", content: "r".repeat(14500) + "RESULT_MID" + "r".repeat(14500) }] },
     ] as AgMessage[],
   })
   it("sends a first tool round with dense client instructions in one input", async () => {
@@ -774,11 +774,16 @@ describe("Antigravity oversized client context", () => {
     expect((await send(messages, rest)).status).toBe(200)
     expect(await steps()).toHaveLength(1)
   })
-  it("loads a newest tool round that cannot be trimmed into one input losslessly instead of refusing it", async () => {
+  for (const [name, han, goal] of [
+    // Fits one input only by cutting the newest result: used to lose its middle silently.
+    ["nearly fits", 20000, 8000],
+    // Does not fit even then: used to fail with 400.
+    ["does not fit", 20800, 30000],
+  ] as const) it(`loads a newest tool round losslessly when it ${name}`, async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "0"
     process.env.MERIDIAN_AGY_MAX_PROMPT_BYTES = "190000"
     const { send, steps } = await fixture()
-    const { messages, ...rest } = denseRound(20000, 38000)
+    const { messages, ...rest } = denseRound(han, 38000, goal)
     const response = await send(messages, rest)
     expect(await response.text()).not.toContain("prompt is too long")
     expect(response.status).toBe(200)

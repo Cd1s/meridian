@@ -33,12 +33,16 @@ function preservedUserMessages(messages: AgRequest["messages"], start: number, r
   }).filter((message): message is AgRequest["messages"][number] => message !== undefined)
 }
 
-/** Only called for fresh replay; warm continuations supply their delta directly. */
+/**
+ * Only called for fresh replay; warm continuations supply their delta directly. With `keepNewest`, only older
+ * turns are shrunk or dropped: a newest tool round that does not fit is an error, not a middle omission.
+ */
 export function renderAgColdTrim(
   request: AgRequest,
   native: string[],
   suffix: string,
   budget: PromptBudget,
+  keepNewest = false,
 ): string {
   const started = Date.now()
   let iterations = 0
@@ -74,7 +78,7 @@ export function renderAgColdTrim(
       if (allowed < 1) return
       let prompt: string
       try {
-        prompt = head + renderAgPromptWithinLimit(history, native, suffix, allowed)
+        prompt = head + renderAgPromptWithinLimit(history, native, suffix, allowed, keepNewest)
       } catch (error) {
         if (error instanceof AntigravityError && error.message.startsWith("prompt is too long:")) return
         throw error

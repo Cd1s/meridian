@@ -135,8 +135,8 @@ and telemetry. This does not provide native token limits.
 
 Antigravity token counts are planning estimates. `estimation.method`
 identifies the ASCII byte/4 estimate, `0.75` tokens per 2-byte UTF-8 code point
-(`U+0080`–`U+07FF`), and a 1-token-per-byte allowance for 3+/4-byte UTF-8 text.
-Dense 3+/4-byte Unicode input can return a higher estimate and hit the per-step
+(`U+0080`–`U+07FF`), `1.8` per 3-byte code point and 1 token per byte of 4-byte
+code points. Dense Unicode input can return a higher estimate and hit the per-step
 guard at a lower byte count than under the previous byte-only policy. The
 estimate does not include hidden CLI context or establish an exact tokenizer.
 Owner-approved 2026-11-22 (#1567), together with cold replay dropping whole older

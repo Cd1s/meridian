@@ -270,23 +270,22 @@ export class AntigravityRun {
     return steps
   }
   /**
-   * One trimmed input, or ordered loading steps when even the newest complete turn does not fit one input.
-   * Trimming drops whole older turns only, so a single tool round plus a dense contract can exceed one step
-   * while the request is a small fraction of the context window.
+   * One input with older turns shrunk or dropped. When even the newest complete turn does not fit next to the
+   * client contract, load everything in ordered steps instead: the model just asked for that tool result, so its
+   * middle must not be omitted silently. Omitting it is the last resort, when the steps exceed their own limits.
    */
-  private coldTrimOrLoad(request: AgRequest, native: string[], singleTokens: number, stepTokens: number): string[] {
+  private coldTrimOrLoad(request: AgRequest, native: string[], singleTokens: number, stepTokens: number, imageTokens: number): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
+    const trim = (keepNewest: boolean) => [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens }, keepNewest)]
+    try { return trim(true) } catch (error) { if (!isPromptTooLong(error)) throw error }
     try {
-      return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })]
-    } catch (error) {
-      if (!isPromptTooLong(error)) throw error
-      let steps: string[]
-      try {
-        steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, stepTokens)
-      } catch (loadError) { throw isPromptTooLong(loadError) ? error : loadError }
-      console.error(JSON.stringify({ event: "antigravity.cold-trim.loaded", messages: request.messages.length, steps: steps.length }))
-      return steps
-    }
+      const steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, stepTokens)
+      if (this.contextFits(stepsTokens(steps) + imageTokens, request.max_tokens)) {
+        console.error(JSON.stringify({ event: "antigravity.cold-trim.loaded", messages: request.messages.length, steps: steps.length }))
+        return steps
+      }
+    } catch (error) { if (!isPromptTooLong(error)) throw error }
+    return trim(false)
   }
   private planSteps(request: AgRequest, images = countAgImages(request.messages)): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
@@ -324,7 +323,7 @@ export class AntigravityRun {
     const latestHasText = blocks(request.messages.at(-1)!).some(block => block.type === "text")
     const latestPayloadLarge = agLatestPayloadBytes(request) >= 32_000
     if (hasToolResults && !contractOversized && !hasLargeToolUse && !latestPayloadLarge) {
-      return this.admitPlannedSteps(this.coldTrimOrLoad(request, native, singleTokens, maxTokens), imageTokens, request.max_tokens)
+      return this.admitPlannedSteps(this.coldTrimOrLoad(request, native, singleTokens, maxTokens, imageTokens), imageTokens, request.max_tokens)
     }
     if (request.messages.length > 1 && (contractOversized || hasToolResults)) {
       try {
@@ -347,7 +346,7 @@ export class AntigravityRun {
     }
     if (historyError) throw historyError
     if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
-    return this.admitPlannedSteps(this.coldTrimOrLoad(request, native, singleTokens, maxTokens), imageTokens, request.max_tokens)
+    return this.admitPlannedSteps(this.coldTrimOrLoad(request, native, singleTokens, maxTokens, imageTokens), imageTokens, request.max_tokens)
   }
   /** Tokens already charged to this native conversation; see SPEC.md "Input and context budgets". */
   private get usedContext(): number {
