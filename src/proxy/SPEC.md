@@ -38,10 +38,10 @@ The server and the default Claude request path:
 
 - `server.ts` **orchestrates**; route handlers stay thin and delegate to
   extracted modules. New pure logic becomes a new leaf module with unit tests.
-- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
+- Leaf modules (`errors`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
   `pluginUpdateCheck`, `sseFailureSniff`) never import `server.ts`, `session/` or `adapter.ts`;
-  `buildInfo`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
+  `buildInfo`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
 - `query.ts` builds SDK options **through the adapter interface**, never from
   tool constants directly.
 - No `as any`, `@ts-ignore`, `@ts-expect-error` or empty catch blocks.
@@ -52,6 +52,16 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 [`api-contract`](../../.agents/references/api-contract.md).
 
 ## Decisions
+
+- **Advertise Opus and Sonnet 5.6 as explicit native 1M models.** Both are
+  subject to the existing context opt-out; bare `opus` and `sonnet` aliases
+  stay on 5.5. Both `server.ts` and `buildQueryOptions` share
+  `thinkingCompatibilityError` in `haikuCompatibility.ts`, rejecting disabled or
+  manual thinking before SDK dispatch for these adaptive-only models rather than
+  silently changing the requested behaviour. Sonnet 5.6 list pricing uses its
+  0.05× cache read rate ($0.10/MTok) instead of Sonnet 5.5's 0.10× rate.
+
+- **Build provenance reads never refresh the checkout's Git index on disk.** Git status still detects staged and working-tree changes, but a killed provenance reader cannot leave an optional index lock behind for other Git operations.
 
 - **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
   Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
@@ -69,6 +79,24 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   once with their original classification and stderr. This changes no recovery,
   telemetry, idle-streak or wire behavior. See
   [exit audit and live log evidence](../../docs/maintenance/PASSTHROUGH_HANDOFF_LOGGING.md).
+
+- **CLI-rejected unparseable tool JSON under `maxTurns=1` surfaces a retryable
+  502 `api_error` without leaking the turn-cap string.** When a single-turn
+  passthrough query fails with `max_turns` and zero captured calls, and every
+  tool call was explicitly rejected by CLI dispatch (matched by exact ID and
+  resolved name, at least one with `InputValidationError: … could not be parsed
+  as JSON`), Meridian keeps the error path (preserving the #552 invariant that
+  an already-streamed broken `tool_use` block is never authorized as `tool_use`
+  or masked behind `max_tokens`), keeps the `uncaptured_veto=incomplete_json`
+  diagnostic on streaming turns (refusing `unclosed`/`unforwarded` blocks), and
+  abandons any unpublished fork so the prior session mapping stays intact.
+  When the error would otherwise fall through to the default 500 `api_error`,
+  both streaming and non-streaming replace the raw `Reached maximum number of
+  turns (1)` error and subprocess stderr with a retryable 502 `api_error`
+  naming the rejected tool(s). Global auth, billing, rate-limit,
+  context-overflow, and CLI-version classifications retain precedence, and
+  `MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY=0` keeps the kill-switch
+  behavior unchanged.
 
 - **Externally stopped Claude Code processes are transient.** SDK exits 143
   (SIGTERM) and 137 (SIGKILL), including the SDK's null-code `terminated by
@@ -122,6 +150,12 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     `[Image attached]` / `[Document attached]`, so unkeyed, only the latest
     turn's media reaches the model (media nested in a packed tool result is
     still dropped).
+  - `tool_choice` maps to Anthropic's shape only when translated `tools` is
+    non-empty (#1666): `"auto"` → `{ type: "auto" }`, `"required"` →
+    `{ type: "any" }`, and `{ type: "function", function: { name } }`
+    (non-empty string name) → `{ type: "tool", name }` (enabling
+    forced-single-tool capture on `/v1/messages`). `"none"`, unknown or
+    malformed values, and requests without tools leave `tool_choice` unset.
   - Packed requests neither look up nor publish a fingerprint mapping. Their
     translated first user message can be the latest turn shared by otherwise
     unrelated conversations. An echoed tool-call ID still derives a key for
@@ -137,6 +171,20 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   (Mythos follows Fable). Values are normalized; an unrecognized value warns
   once and keeps the default, because with Extra Usage enabled a silent 1M
   choice is silently billed. A generic multi-tier switch was rejected.
+- **Mid-conversation tool changes (`toolChanges.ts`, beta
+  `inline-tools-2026-09-15`).** Only `role: "system"` array entries are
+  inspected, without mutating `body.tools` or `body.messages` (so lineage and
+  SDK UUID mappings stay intact). Valid `tool_addition` blocks require
+  `tool: { type: "tool_definition", definition }` with a trimmed non-empty
+  `name`, optional string `description`, and `input_schema` object with
+  `type: "object"` (optional record `properties` and string-array `required`).
+  Valid `tool_removal` blocks require `tool: { type: "tool_reference", name }`
+  with a trimmed non-empty `name`; malformed wrappers and blocks in
+  `user`/`assistant` messages are ignored without changing the tool list.
+  `server.ts` folds changes **after** `sessionToolCache` recovery/inheritance
+  restoration so removing every tool on a continued session clears the set
+  without resurrecting cached tools, and omitting `tools` with a
+  `tool_addition` preserves cached tools and folds the addition on top.
 - **Passthrough tool sets are shared by content, never by lifetime.** Sessions
   sending identical tools share one built definition set (#1410) and one raw
   tool list (#1444), found through process-wide indexes keyed by a digest of
@@ -164,6 +212,35 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   early-stop tracker, so the CLI's refusal stays inside the SDK and the model
   retries with the real search. Known limit, the same as for the bare name: a
   turn whose budget runs out on repeated refusals ends as a max-turns error.
+- **JSON passthrough groups assistant fragments by model-response identity.**
+  One response can arrive as separate SDK assistant fragments for parallel
+  calls. Counting fragments as turns dropped later CLI-refused calls: those
+  calls never reached the PreToolUse hook, so the captured-call merge could
+  not restore them. Once a fragment adds a `tool_use` to the JSON response,
+  accept later content and stop reasons only when their nonempty Anthropic
+  `message.id` matches that first tool-bearing response. Missing, empty or
+  different IDs fail closed for the entire later fragment, including text,
+  thinking and new calls. Tracker growth, settlement, its kill switch and SDK
+  fragment UUIDs do not prove response membership.
+  - The client assistant UUID follows the same response once a client-forwarded
+    call is visible, including clearing it for an accepted UUID-less fragment.
+    Internal tools such as `StructuredOutput` do not freeze this map: a schema
+    retry must still record the successful attempt's UUID.
+  - Same-response refused batches preserve IDs, inputs and order, matching SSE.
+    Hidden digest content, stop reasons and UUIDs stay internal. This changes
+    neither SSE delivery, checkpoint eligibility nor max-turns error recovery.
+    HTTP regressions are in `passthrough-early-stop-integration.test.ts`.
+  - When `tool_choice` forces a single tool (`type: "tool"` or
+    `disable_parallel_tool_use: true`), the JSON merge caps the response to
+    the first non-dropped `tool_use` block even when overflow calls skipped
+    the PreToolUse hook (such as CLI-refused parallel calls), removes any
+    dropped IDs from `capturedToolUses`, and marks the turn as a
+    forced-single overflow so its diverging SDK transcript is not stored for
+    resume. Omitted captured `tool_use` blocks are inserted at their
+    first-seen causal position (`content_block_start`, `PreToolUse` capture,
+    or assistant fragment arrival) relative to existing `tool_use` blocks
+    rather than appended at the tail, so a later refused call present in
+    `contentBlocks` cannot displace an earlier omitted captured call.
 - **Transcript retention is opt-in and delegated to Claude Code (#1261,
   owner decision 2026-10-27).** Meridian's empty `settingSources` (#490/#634)
   also skips Claude Code's retention cleanup, so transcripts Meridian's own GC
@@ -224,7 +301,21 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 - **Per-request cache lifetime** (`cacheTtl.ts`, #1618).
   On the three Claude generation routes, `x-meridian-cache-ttl: 5m` sets
   `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code subprocess.
-  Auxiliary requests retain their existing pin.
+  Auxiliary requests retain their existing pin, except a side-call fork over
+  a conversation whose durable mapping was last used more than an hour ago
+  (`PROMPT_CACHE_TTL_MS`, logged `auxiliary=fork:cold`).
+  - *Cold fork.* Such a fork finds the conversation's one-hour cache expired
+    and writes the whole history. Written at five minutes, that entry did not
+    serve the conversation's next turn, which looks it up at the one-hour
+    tier and wrote the history again (2026-12-02, `opus[1m]` on Max: 33k
+    rewritten; evidence `omp-cold-fork-cache-tier-20261202`). At the CLI's
+    default tier the next turn reads it. A warm fork writes only its own
+    tail, which no later turn reads, so it keeps the cheaper pin. The age is
+    the durable mapping's `lastUsedAt`, which only a published turn moves:
+    further side calls before the next turn, or a conversation a keepalive
+    kept warm, also count as cold and write their small tail at the default
+    tier. The pin is dropped only once the fork is certain to resume; a fork
+    turned into a fresh replay, before or after the SDK starts, keeps it.
   - Interactive and short-lived batch callers can share a Claude profile
     while choosing the cache write tier that fits each workload. The
     override follows the request through translation and profile failover.

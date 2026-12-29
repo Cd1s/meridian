@@ -105,7 +105,12 @@ the same `opencode-turn.key`/`MERIDIAN_OPENCODE_ATTESTATION_KEY` and accepted
 only by the Pi adapter (OpenCode rejects it, and Pi rejects OpenCode
 generations); `plugin.pi` (`"configured"`/`"not-configured"`) beside
 `plugin.opencode` in `/health`; and `MERIDIAN_SOURCE` in a child Pi process's
-environment, which the extension sends as `x-meridian-source`.
+environment, which the extension sends as `x-meridian-source`. On
+`fork-side-call` requests (#1450), the extension also sends
+`x-parent-session-id` naming the parent conversation's session ID; the Pi
+adapter uses it read-only to check that conversation's active `[1m]`
+rate-limit pause on the same profile (`pi1` attestation and subtree
+cancellation are unchanged).
 
 Antigravity additionally accepts `statePath`, `plugins` and `pluginPaths` under its
 backend options. These are provider-specific and do not change Claude plugin
@@ -128,9 +133,10 @@ numeric budget adaptation occurred, and `x-meridian-effective-model` /
 health exposes `thinkingBudgets`, and effective model IDs appear in responses
 and telemetry. This does not provide native token limits.
 
-Antigravity token counts are planning estimates. `estimation.method` now
-identifies the ASCII byte/4 estimate plus a conservative non-ASCII UTF-8 byte
-allowance. Dense Unicode input can return a higher estimate and hit the per-step
+Antigravity token counts are planning estimates. `estimation.method`
+identifies the ASCII byte/4 estimate, `0.75` tokens per 2-byte UTF-8 code point
+(`U+0080`–`U+07FF`), and a 1-token-per-byte allowance for 3+/4-byte UTF-8 text.
+Dense 3+/4-byte Unicode input can return a higher estimate and hit the per-step
 guard at a lower byte count than under the previous byte-only policy. The
 estimate does not include hidden CLI context or establish an exact tokenizer.
 Owner-approved 2026-11-22 (#1567), together with cold replay dropping whole older

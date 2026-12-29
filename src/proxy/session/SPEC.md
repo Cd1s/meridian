@@ -271,6 +271,66 @@ reclaim, not through a second `releaseOwned`: a bare release racing a
 same-process reclaim could move a successor's live lock between its check and
 its rename, breaking mutual exclusion.
 
+## Session turn fence recovery
+
+When a resumed or published turn fails mandatory durable cleanup — a failed
+priority rollback or `evictSession` return, an exception thrown by either, or a
+`BookkeepingCommitUncertainError` from transcript publication — `finishRequest`
+retains both the in-process `SessionTurnLease` and the cross-process turn lock
+so no later turn can resume a transcript whose durable mapping may have drifted.
+
+While fenced:
+
+- **Diagnostic logging.** Each retained fence records its cause
+  (`priority_rollback_failed`, `evict_session_failed`,
+  `priority_rollback_exception`, `evict_session_exception`, or
+  `publication_commit_uncertain`), a strictly allowlisted detail (safe error
+  class name, optional OS/SQLite error code, or controlled reason tag such as
+  `expected_generation_mismatch` or `same_transcript_generation_changed` —
+  never raw `error.message` text, paths, tokens, or prompts), truncated session
+  key, and expected generation. The server emits both
+  `session.turn_fenced_after_cleanup_failure` and the `plog` line naming that
+  cause and controlled detail, and validates the cause against the closed union
+  before logging or returning HTTP `409`.
+- **Fail-fast waiters.** `SessionTurnLease.fence(reason)` keeps the key active
+  (so profile-copy pruning also skips it), rejects any already-queued waiters
+  synchronously with `SessionTurnFencedError`, and causes new arrivals on that
+  session key to return HTTP `409` (`conflict_error`) with `Retry-After` in the
+  endpoint's error envelope (`/v1/messages`, `/messages`, `/v1/chat/completions`,
+  and `/v1/responses` via `relayInnerError`). Other sessions are unaffected.
+- **Bounded exponential-backoff recovery.** `TurnFenceRecoveryRegistry`
+  (`turnFenceRecovery.ts`) retries every recorded mandatory durable cleanup on
+  exponential backoff (`SESSION_TURN_FENCE_RETRY_MS`, default 1 s, doubling to
+  `SESSION_TURN_FENCE_RETRY_MAX_MS`, default 60 s, repeating the cap). An
+  in-process and cross-process lease remain held until every cleanup succeeds
+  or an authoritative store lookup proves the mapping is absent (with no legacy
+  row) or replaced by a genuinely distinct SDK transcript
+  (`claudeSessionId !== poisonedClaudeSessionId`). A generation bump on the
+  same poisoned transcript identity (for example from a metadata update) keeps
+  the fence held and evicts using the newly observed generation until the
+  mapping is gone or replaced by another transcript. Read errors, unknown
+  transcript identities, and thrown errors keep the fence held. For
+  `priority_rollback_*` and priority `publication_commit_uncertain`, recovery
+  never releases based on a session-mapping lookup alone: it retries atomic
+  priority rollback (`recoverPriorityPublicationRollback`, restoring mapping,
+  priority assignment, and rollback protection while blocking any still-pending
+  attempt owned by the publication's `attemptOwnerToken`, or accepting an
+  already-settled attempt while rejecting foreign live owners) and otherwise
+  authoritatively inspects every affected durable record together
+  (`lookupPriorityRecoveryState`) — failing closed if any record cannot be
+  verified absent, restored, or safely superseded. For non-committed priority
+  uncertain publications whose pending attempt still holds `attemptOwnerToken`,
+  recovery blocks that attempt before releasing. For
+  `publication_commit_uncertain`, pins on the uncertain transcript locator
+  remain retained while recovery cleans up any landed poisoned mapping and
+  priority state. Once all cleanups settle, both leases are released and the
+  next turn proceeds without stale resume.
+- **Shutdown.** `beginDrain()` / `closeBackend()` stops future retry timers,
+  stops cross-process lock heartbeats without releasing locks or dropping live
+  tokens, and joins any retry attempt currently in flight before closing
+  bookkeeping so shutdown leaks no timers or unhandled rejections and never
+  releases a fence whose cleanup did not succeed.
+
 ## Abandoned lifecycle and store locks
 
 The same failure wedges the session-lifecycle lock (`session-gc.json.lock`,
@@ -390,6 +450,71 @@ Pi side call can lack a reminder-only block the conversation's turns carry
 (seen in production 2026-11-26; its cause in omp is not known). The fork
 writes nothing back and is never marked interrupted (`interruptCandidateOf`
 skips side requests), so the positions it resumed in never reach the mapping.
+
+## SQLite reconcile and batched deletion
+
+- **Clean pinned-page skipping** (`bookkeeping/lifecycleReconcileSql.ts`). Both
+  `rescue` and `retire` passes query SQLite for candidate keys only (`PAGE_SIZE`
+  128, bounded by the initial `upper` key) and merge in ephemeral pins from
+  `options.pinProvider` / `pins` in JS (never as variable-length SQL bind lists):
+  - `rescue` selects keys with any `resource_leases` row, `state = 'deleting'`,
+    or `state IN ('prepared', 'retired', 'deleted')` with a matching
+    `mapping_pins` row (`generation IS NULL OR generation = r.generation`).
+  - `retire` selects `prepared` rows with `updated_at <= cutoff` and no leases,
+    non-live rows with a matching `mapping_pins` row, and — only when
+    `pendingCount < limit` — unpinned lease-free `live` rows.
+  - Because cleanliness is computed directly from the committed SQLite snapshot
+    (never cached in memory), crashes, restarts and generation changes cannot
+    cause a dirty, leased, or un-retired row to be skipped.
+  - After refreshing ephemeral pins outside the transaction, a page opens a
+    write transaction only when at least one row needs mutation (dead lease,
+    recoverable `deleting` row, pinned non-live row, due `prepared` row, or
+    unpinned `live` row during `retire`). Inside the write transaction every
+    mutation still checks `generation` and `row_version` CAS, durable pins and
+    leases.
+  - `resourcesPinned` is counted at the end from a read snapshot over
+    `r.key <= upper` (durable matching pins plus distinct ephemeral matches,
+    throwing if an ephemerally pinned row is `deleted`).
+
+- **Batched SDK child deletion** (`bookkeeping/lifecycleDeletionSql.ts`,
+  `sessionLifecycle.ts`). SQLite `runDeletionPhase` defaults to
+  `deletionBatchSize = 32` (`positiveOption`, clamped to `[1, 32]` in
+  `claimDeletionBatch`). It uses the single-item path when a custom `deleter` is
+  supplied, when `batchSize === 1` or `remaining === 1`, or when a batch claims
+  only one row. JSON `runGc` stays single-item.
+  - `claimDeletionBatch` claims eligible `retired` rows (due `next_attempt_at`,
+    no durable or ephemeral pin, no lease) sharing one `configDir` in oldest
+    `(updated_at, key)` order inside one write transaction, scanning at most
+    `MAX_BATCH_SCAN_PAGES = 4` pages once `targetConfigDir` is chosen. Every SQL
+    statement uses fixed arity (at most 10 bind parameters, well below SQLite's
+    variable limit).
+  - `attachDeletionExecutorBatch` and `finishDeletionBatch` each update every
+    item inside a single atomic write transaction under full
+    `state='deleting'`, `deletion_token`, `deletion_owner_json`, `generation`
+    and `row_version` CAS; any mismatch rolls back the entire batch.
+    `finishDeletionBatch` calls `pruneTombstones` once after applying all
+    settlements.
+  - `deleteBatchWithSdkChild` passes the JSON batch payload over the child
+    process's `stdin` pipe (`stdio: ["pipe", "pipe", "pipe"]`, reading from fd
+    `0`, handling `EPIPE`/`ERR_STREAM_DESTROYED` safely, closing `stdin` after
+    opening the gate, and destroying it on aborted or unopened teardown) so long
+    paths across 32 items cannot hit OS `ARG_MAX` / environment-block limits and
+    a parent crash leaves no extra temp file residue inside `deletion-gates/`.
+    The child emits one random-UUID-prefixed verdict line to stdout immediately
+    as each item finishes; diagnostic stdout/stderr are decoded via
+    `StringDecoder("utf8")` and strictly capped, while verdict lines are parsed
+    stream-wise independently of the capped stdout buffer (preserving split
+    multi-byte UTF-8 chunks and flushing any partial final line without a
+    trailing `\n` once the child closes). Execution uses a per-item inactivity
+    timeout (`deletionTimeoutMs`, reset only when a new valid verdict arrives
+    for an expected unsettled item), capped at `deletionTimeoutMs * batch.length`,
+    and aborts immediately on `options.admissionSignal`. An unjoined batch child
+    throws `DeletionStillRunningError` and leaves the whole batch fenced in
+    `deleting` until recovery; once a child is reaped/joined (including after
+    timeout, abort, or mid-batch crash), `runDeletionPhase` settles each item
+    with its recorded verdict (clearing `admissionSignal` for the post-join
+    durable settlement commit) and returns only un-verdicted items to `retired`
+    with exponential backoff.
 
 ## Known limitations
 

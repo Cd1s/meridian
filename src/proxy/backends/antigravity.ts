@@ -24,15 +24,14 @@ function droppedToolHeaders(names: string[]): Record<string, string> {
   return { "x-meridian-dropped-tools": sample.join(","), "x-meridian-dropped-tools-count": String(names.length) }
 }
 
-const AG_REQUEST_BODY_LIMIT = 8 * 1024 * 1024
-const AG_REQUEST_BODY_TARGET = Math.floor(7.5 * 1024 * 1024)
-const AG_IMAGE_OMIT_NOTE = "[image omitted to fit the 8 MiB request limit]"
+/** Rendered images one conversation may carry; AgAttachments refuses more with 413. */
+const AG_MAX_CLIENT_IMAGES = 60
 
 type JsonArray = unknown[]
 type ImageSlot = { container: JsonArray; index: number }
 
 function jsonBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value))
+  return Buffer.byteLength(JSON.stringify(value) ?? "")
 }
 
 function imageSlots(value: unknown, slots: ImageSlot[] = []): ImageSlot[] {
@@ -48,17 +47,26 @@ function imageSlots(value: unknown, slots: ImageSlot[] = []): ImageSlot[] {
   return slots
 }
 
-/** Replace oldest inline images until an oversized Anthropic body fits the safe 7.5 MiB target. */
-export function shrinkOversizedAgImages(value: unknown, target = AG_REQUEST_BODY_TARGET): { value: unknown; changed: boolean; bytes: number } {
+/**
+ * Replace the oldest inline images until an oversized Anthropic body fits `limitMiB` and the image cap.
+ * Clients resend every image on every request, and each newly replaced image changes completed history, which
+ * costs a cold replay. Replacing in blocks (1/8 of the limit, or 15 images) keeps the replaced set unchanged while
+ * the conversation grows within a block.
+ */
+export function shrinkOversizedAgImages(value: unknown, limitMiB = agMaxRequestMiB(), target = Math.floor(limitMiB * 0.9375 * 1024 * 1024)): { value: unknown; changed: boolean; bytes: number } {
   let bytes = jsonBytes(value)
-  if (bytes <= target) return { value, changed: false, bytes }
   const slots = imageSlots(value)
+  const block = Math.ceil(target / 8)
+  const goalBytes = bytes <= target ? bytes : bytes - Math.ceil((bytes - target) / block) * block
+  const dropCount = slots.length <= AG_MAX_CLIENT_IMAGES ? 0 : Math.ceil((slots.length - AG_MAX_CLIENT_IMAGES) / 15) * 15
+  const note = { type: "text", text: `[image omitted to fit the ${limitMiB} MiB request limit]` }
+  const noteBytes = jsonBytes(note)
   let changed = false
-  for (const slot of slots) {
-    if (bytes <= target) break
-    slot.container[slot.index] = { type: "text", text: AG_IMAGE_OMIT_NOTE }
+  for (const [at, slot] of slots.entries()) {
+    if (bytes <= goalBytes && at >= dropCount) break
+    bytes += noteBytes - jsonBytes(slot.container[slot.index])
+    slot.container[slot.index] = note
     changed = true
-    bytes = jsonBytes(value)
   }
   return { value, changed, bytes }
 }
@@ -67,7 +75,15 @@ function errorResponse(error: unknown): Response {
   const e = error instanceof AntigravityError ? error : new AntigravityError(error instanceof Error ? error.message : String(error), 503, "api_error")
   return Response.json({ type: "error", error: { type: e.type, message: e.message } }, { status: e.status, headers: e.retryAfter ? { "retry-after": String(e.retryAfter) } : {} })
 }
-async function readBody(request: Request, shrinkImages = false): Promise<unknown> {
+/** Maximum request body in MiB (default 8; integers 1-256). */
+export function agMaxRequestMiB(): number {
+  const raw = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return 8
+  const value = Number(raw)
+  return Number.isSafeInteger(value) && value >= 1 ? Math.min(value, 256) : 8
+}
+/** `shrinkImages` reads up to twice the limit and replaces the oldest images until the body fits it. */
+async function readBody(request: Request, limitMiB: number | null = agMaxRequestMiB(), shrinkImages = false): Promise<unknown> {
   if (!request.body) throw new AntigravityError("Missing request body")
   const reader = request.body.getReader()
   const chunks: Uint8Array[] = []; let length = 0
@@ -75,16 +91,13 @@ async function readBody(request: Request, shrinkImages = false): Promise<unknown
     while (true) {
       const { done, value } = await reader.read(); if (done) break
       length += value.length
-      if (length > 16 * 1024 * 1024) { await reader.cancel(); throw new AntigravityError("Request exceeds 16 MiB", 413) }
+      if (limitMiB !== null && length > (shrinkImages ? 2 : 1) * limitMiB * 1024 * 1024) { await reader.cancel(); throw new AntigravityError(`Request exceeds ${limitMiB} MiB; compact the conversation or raise MERIDIAN_AGY_MAX_REQUEST_MIB`, 413) }
       chunks.push(value)
     }
     const value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown
-    if (!shrinkImages) {
-      if (jsonBytes(value) > AG_REQUEST_BODY_LIMIT) throw new AntigravityError("Request exceeds 8 MiB", 413)
-      return value
-    }
-    const compacted = shrinkOversizedAgImages(value)
-    if (compacted.bytes > AG_REQUEST_BODY_LIMIT) throw new AntigravityError("Request exceeds 8 MiB after image adaptation", 413)
+    if (!shrinkImages || limitMiB === null) return value
+    const compacted = shrinkOversizedAgImages(value, limitMiB)
+    if (compacted.bytes > limitMiB * 1024 * 1024) throw new AntigravityError(`Request exceeds ${limitMiB} MiB after image adaptation; compact the conversation or raise MERIDIAN_AGY_MAX_REQUEST_MIB`, 413)
     return compacted.value
   } catch (error) {
     if (error instanceof AntigravityError) throw error
@@ -178,11 +191,11 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     return recoverResults(body, signal, continuationResults)
   }
 
-  async function messages(request: Request, saveCompletedAnswers = true): Promise<Response> {
+  async function messages(request: Request, saveCompletedAnswers = true, limitMiB: number | null = agMaxRequestMiB()): Promise<Response> {
     if (runtime.draining) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
     if (request.headers.has("x-meridian-profile")) throw new AntigravityError("Antigravity uses the current agy account; Claude profile routing is unavailable")
     const adaptThinkingBudgets = !!runtime.options.adaptThinkingBudgets
-    const rawRequest = await runtime.plugins.request(await readBody(request, true), request.signal)
+    const rawRequest = await runtime.plugins.request(await readBody(request, limitMiB, true), request.signal)
     const rawObject = rawRequest && typeof rawRequest === "object" ? rawRequest as Record<string, unknown> : undefined
     const originalModel = typeof rawObject?.model === "string" ? rawObject.model : undefined
     const originalEffort = rawObject?.output_config && typeof rawObject.output_config === "object" ? (rawObject.output_config as Record<string, unknown>).effort : undefined
@@ -513,7 +526,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         return Response.json({ object: "list", data: models.map(id => ({ id, type: "model", object: "model", display_name: id, owned_by: "antigravity" })), has_more: false, first_id: models[0], last_id: models.at(-1) })
       }
       if (request.method === "POST" && path === "/v1/messages/count_tokens") {
-        const { request: parsed, droppedTools } = parseAgRequestWithMeta(await readBody(request, true), !!runtime.options.adaptThinkingBudgets)
+        const { request: parsed, droppedTools } = parseAgRequestWithMeta(await readBody(request, agMaxRequestMiB(), true), !!runtime.options.adaptThinkingBudgets)
         return Response.json(estimateAgTokens(parsed), {
           headers: {
             "x-meridian-token-count": "estimate",
@@ -521,7 +534,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           },
         })
       }
-      if (request.method === "POST" && path === "/v1/responses/input_tokens") return await agOpenai(request, await readBody(request), true, request => messages(request, false), responses, responseJobs, { countTokens: true })
+      if (request.method === "POST" && path === "/v1/responses/input_tokens") {
+        const limitMiB = agMaxRequestMiB()
+        return await agOpenai(request, await readBody(request, limitMiB), true, request => messages(request, false, null), responses, responseJobs, { countTokens: true, maxRequestMiB: limitMiB })
+      }
       const storedResponse = /^\/v1\/responses\/(resp_agy_[a-f0-9]{32})(?:\/(input_items|cancel))?$/.exec(path)
       if (storedResponse) {
         const id = storedResponse[1]!, operation = storedResponse[2]
@@ -557,7 +573,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           return Response.json(current.response, { headers: { 'cache-control': 'no-store' } })
         }
       }
-      if (request.method === "POST" && ["/v1/chat/completions", "/v1/responses"].includes(path)) return await agOpenai(request, await readBody(request), path === "/v1/responses", request => messages(request, false), responses, responseJobs)
+      if (request.method === "POST" && ["/v1/chat/completions", "/v1/responses"].includes(path)) {
+        const limitMiB = agMaxRequestMiB()
+        return await agOpenai(request, await readBody(request, limitMiB), path === "/v1/responses", request => messages(request, false, null), responses, responseJobs, { maxRequestMiB: limitMiB })
+      }
       if (request.method === "POST" && ["/v1/messages", "/messages"].includes(path)) return await messages(request)
       return errorResponse(new AntigravityError("Endpoint unavailable on the Antigravity backend", 404, "not_found_error"))
     } catch (error) { return errorResponse(error) }

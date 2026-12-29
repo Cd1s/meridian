@@ -22,12 +22,14 @@ export class AgState {
     this.unlock = lockState(path + '.lock')
     let opened: Database.Database | undefined
     try {
-    this.connection = opened = new Database(path)
-    this.db.pragma('busy_timeout = 5000')
-    this.db.pragma('journal_mode = WAL')
-    this.db.pragma('secure_delete = ON')
-    this.db.exec('CREATE TABLE IF NOT EXISTS ag_state (kind TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL, json TEXT NOT NULL, bytes INTEGER NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(kind,id)); CREATE INDEX IF NOT EXISTS ag_state_expiry ON ag_state(expires)')
-    this.prune()
+      this.connection = opened = new Database(path)
+      this.db.pragma('busy_timeout = 5000')
+      // Fork: keep WAL (upstream #1677 uses DELETE). One locked owner holds the only connection, so SQLite's
+      // WAL-reset race cannot occur, and the panel collector needs the -shm file to recognise live state.
+      this.db.pragma('journal_mode = WAL')
+      this.db.pragma('secure_delete = ON')
+      this.db.exec('CREATE TABLE IF NOT EXISTS ag_state (kind TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL, json TEXT NOT NULL, bytes INTEGER NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(kind,id)); CREATE INDEX IF NOT EXISTS ag_state_expiry ON ag_state(expires)')
+      this.prune()
     } catch (error) { try { opened?.close() } finally { this.unlock?.() }; throw error }
   }
   private prune() { this.db.prepare('DELETE FROM ag_state WHERE expires <= ?').run(Date.now()) }

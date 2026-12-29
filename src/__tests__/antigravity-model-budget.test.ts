@@ -42,4 +42,12 @@ describe('Antigravity per-model context budget', () => {
     expect(agHistoryLimits({ MERIDIAN_AGY_MAX_CONTEXT_TOKENS: '1048576' }).contextBudget('gpt-oss-120b-medium')).toBe(1_048_576)
     expect(() => agHistoryLimits({ MERIDIAN_AGY_MAX_CONTEXT_TOKENS: '1048577' })).toThrow()
   })
+
+  it('turns opt-in chunked history on only for 1', () => {
+    expect(agHistoryLimits({}).chunked).toBe(false)
+    expect(agHistoryLimits({ MERIDIAN_AGY_CHUNKED_HISTORY: '' }).chunked).toBe(false)
+    expect(agHistoryLimits({ MERIDIAN_AGY_CHUNKED_HISTORY: '0' }).chunked).toBe(false)
+    expect(agHistoryLimits({ MERIDIAN_AGY_CHUNKED_HISTORY: '1' }).chunked).toBe(true)
+    expect(() => agHistoryLimits({ MERIDIAN_AGY_CHUNKED_HISTORY: '2' })).toThrow('MERIDIAN_AGY_CHUNKED_HISTORY must be 0 or 1')
+  })
 })

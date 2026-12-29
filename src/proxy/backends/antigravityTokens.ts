@@ -1,10 +1,23 @@
 import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgRequest } from './antigravityProtocol'
 
-/** Non-ASCII uses a UTF-8 byte-fallback upper bound; ASCII retains the existing byte/4 estimate. */
+/**
+ * Estimated tokens per character class. ASCII is byte/4; 2-byte UTF-8 (U+0080-U+07FF: Latin Extended, Greek,
+ * Cyrillic, Hebrew, Arabic...) is 0.75 per char; 3-byte (CJK, kana, Hangul, Thai, symbols) is 1.8 per char;
+ * 4-byte (emoji) is 1 per UTF-8 byte. Measured on agy 1.5.17, 2026-12-30, tokens per 3-byte char: Chinese prose
+ * 0.74-0.78 on Gemini 4 and 1.22 on Claude Sonnet 5.5; Japanese, Korean and Thai 0.30-1.35; uniformly random Han, the worst case,
+ * 2.1. At 1.8 even random Han in a 52,000-token step stays below the ~64,000-token single-step cutoff.
+ */
 export function agTextTokenWeight(text: string): number {
-  let ascii = 0
-  for (let at = 0; at < text.length; at++) if (text.charCodeAt(at) <= 0x7f) ascii++
-  return Math.max(Buffer.byteLength(text) / 4, Buffer.byteLength(text) - ascii * 0.75)
+  let ascii = 0, twoByte = 0, threeByte = 0, surrogates = 0
+  for (let at = 0; at < text.length; at++) {
+    const code = text.charCodeAt(at)
+    if (code <= 0x7f) ascii++
+    else if (code <= 0x7ff) twoByte++
+    else if (code >= 0xd800 && code <= 0xdfff) surrogates++
+    else threeByte++
+  }
+  // Integer numerator: weights of concatenated text must add up exactly.
+  return (ascii * 5 + twoByte * 15 + threeByte * 36 + surrogates * 40) / 20
 }
 export function estimateAgTextTokens(text: string): number { return Math.ceil(agTextTokenWeight(text)) }
 
@@ -39,6 +52,6 @@ export function estimateAgTokens(request: AgRequest, continuation = false, nativ
   return {
     input_tokens: estimateAgTextTokens(renderAgPrompt({ ...request, messages }, nativeTools, { continuation }) + suffix) + countAgImages(request.messages) * AG_IMAGE_TOKENS,
     estimated: true,
-    estimation: { method: 'max-utf8-bytes/4-ascii/4-plus-non-ascii-utf8-bytes', image_tokens_per_attachment: AG_IMAGE_TOKENS, includes_cli_context: false, exact_tokenizer_available: false, excluded_unprocessed_media: unprocessedMedia },
+    estimation: { method: 'ascii/4-plus-2byte*0.75-plus-3byte*1.8-plus-4byte-utf8-bytes', image_tokens_per_attachment: AG_IMAGE_TOKENS, includes_cli_context: false, exact_tokenizer_available: false, excluded_unprocessed_media: unprocessedMedia },
   }
 }

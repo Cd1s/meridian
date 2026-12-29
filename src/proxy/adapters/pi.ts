@@ -23,10 +23,12 @@
  * - Manages its own tool execution loop: passthrough mode is appropriate
  * - No subagent routing: pi-coding-agent is single-agent (pylon adds orchestration on top)
  *
- * Detection: pi mimics Claude Code's User-Agent, so automatic detection is
- * unreliable. Use one of:
+ * Detection: pi 0.87+ sends its own User-Agent — `pi (<system>; <arch>)` —
+ * which detect.ts matches directly. Older pi (and forks like pylon/OMP)
+ * mimic Claude Code's `claude-cli/` User-Agent, so automatic detection is
+ * unreliable there; use one of:
  * - x-meridian-agent: pi header (per-request)
- * - MERIDIAN_DEFAULT_AGENT=pi env var (global default)
+ * - MERIDIAN_DEFAULT_AGENT=pi env var (resolves the claude-cli collision)
  */
 
 import type { Context } from "hono"
@@ -143,6 +145,24 @@ export const piAdapter: AgentAdapter = {
    */
   getSessionId(c: Context, body?: unknown): string | undefined {
     return piSessionKey(c, body)
+  },
+
+  /**
+   * NOTE: agent-specific (pi) — Pi 1.3+ sends side calls (compaction, branch
+   * summaries) with a fresh session ID and `x-meridian-source: fork-side-call`
+   * so they keep the conversation's model tier without sharing its session
+   * mapping. The Meridian Pi extension sends `x-parent-session-id` naming that
+   * conversation so the side call honors an active `[1m]` rate-limit pause
+   * instead of wasting a refused attempt (#1450). Read-only for the bench
+   * check: `getParentSessionId` stays unset so side calls are not wired into
+   * subtree cancellation, and non-`fork-side-call` requests ignore the header.
+   */
+  getExtendedContextBenchParentSessionId(c: Context, body?: unknown): string | undefined {
+    if (c.req.header("x-meridian-source") !== "fork-side-call") return undefined
+    const parentSessionId = c.req.header("x-parent-session-id")?.trim()
+    if (!parentSessionId) return undefined
+    const sessionKey = piSessionKey(c, body)
+    return parentSessionId === sessionKey ? undefined : parentSessionId
   },
 
   /**

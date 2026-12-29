@@ -180,11 +180,13 @@ export class AntigravityRun {
   responseId?: string
   private writtenTokens = 0
   private outputTokens = 0
-  /** The latest reported call (input, cache reads and output, priming included) minus the writes it is credited with. */
-  private reportedOffset?: number
-  /** writtenTokens just after the latest stdin prompt. */
-  private promptWrites = 0
-  /** agy received a tool-result batch or produced output after the latest reported call. */
+  /** Latest applied parent report: its call's total tokens, writtenTokens when it arrived, and the held round it may not have read; see SPEC.md "Input and context budgets". */
+  private report?: { total: number; writes: number; unread: number }
+  /** Result tokens accepted since the latest applied report or stdin prompt. */
+  private resultsSinceReport = 0
+  private lastUsageIndex?: number
+  private lastActivityIndex?: number
+  /** agy received an input or tool-result batch, or produced output, after the latest reported call. */
   private activitySinceReport = false
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
@@ -267,6 +269,25 @@ export class AntigravityRun {
     if (!this.contextFits(stepsTokens(steps) + imageTokens, output)) throw new AntigravityError("prompt is too long: planned input exceeds the estimated Antigravity context budget")
     return steps
   }
+  /**
+   * One trimmed input, or ordered loading steps when even the newest complete turn does not fit one input.
+   * Trimming drops whole older turns only, so a single tool round plus a dense contract can exceed one step
+   * while the request is a small fraction of the context window.
+   */
+  private coldTrimOrLoad(request: AgRequest, native: string[], singleTokens: number, stepTokens: number): string[] {
+    const { historyLimits: limits, promptBytes } = this.runtime
+    try {
+      return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })]
+    } catch (error) {
+      if (!isPromptTooLong(error)) throw error
+      let steps: string[]
+      try {
+        steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, stepTokens)
+      } catch (loadError) { throw isPromptTooLong(loadError) ? error : loadError }
+      console.error(JSON.stringify({ event: "antigravity.cold-trim.loaded", messages: request.messages.length, steps: steps.length }))
+      return steps
+    }
+  }
   private planSteps(request: AgRequest, images = countAgImages(request.messages)): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
     const contextTokens = this.runtime.historyLimits.contextBudget(request.model)
@@ -281,7 +302,7 @@ export class AntigravityRun {
     const splitAllowed = !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
     if (this.restored) {
       if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return this.admitPlannedSteps([assertAgStep(full, promptBytes, singleTokens)], imageTokens, request.max_tokens)
-      const split = planAgLatestContent(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), maxTokens, availableContext - Math.max(this.writtenTokens, this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset) - this.outputTokens, agLatestPayloadBytes(request) >= 32_000)
+      const split = planAgLatestContent(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), maxTokens, availableContext - this.usedContext, agLatestPayloadBytes(request) >= 32_000)
       if (split) return this.admitPlannedSteps(split, imageTokens, request.max_tokens)
       this.checkContext(full, request.max_tokens)
       return this.admitPlannedSteps([assertAgStep(full, promptBytes, maxTokens)], imageTokens, request.max_tokens)
@@ -303,7 +324,7 @@ export class AntigravityRun {
     const latestHasText = blocks(request.messages.at(-1)!).some(block => block.type === "text")
     const latestPayloadLarge = agLatestPayloadBytes(request) >= 32_000
     if (hasToolResults && !contractOversized && !hasLargeToolUse && !latestPayloadLarge) {
-      return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
+      return this.admitPlannedSteps(this.coldTrimOrLoad(request, native, singleTokens, maxTokens), imageTokens, request.max_tokens)
     }
     if (request.messages.length > 1 && (contractOversized || hasToolResults)) {
       try {
@@ -326,12 +347,16 @@ export class AntigravityRun {
     }
     if (historyError) throw historyError
     if (singleTokens < 1) throw new AntigravityError("prompt is too long: images exceed the estimated Antigravity context budget")
-    return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
+    return this.admitPlannedSteps(this.coldTrimOrLoad(request, native, singleTokens, maxTokens), imageTokens, request.max_tokens)
+  }
+  /** Tokens already charged to this native conversation; see SPEC.md "Input and context budgets". */
+  private get usedContext(): number {
+    const local = this.writtenTokens + this.outputTokens
+    const observed = this.report ? this.report.total + this.writtenTokens - this.report.writes + this.report.unread : 0
+    return Math.max(local, observed)
   }
   private contextFits(next: number, output?: number): boolean {
-    const local = this.writtenTokens + this.outputTokens
-    const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
-    return Math.max(local, observed) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
+    return this.usedContext + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number, imageTokens = 0): void {
     if (!this.contextFits(estimateAgTextTokens(prompt) + imageTokens, output)) throw new AntigravityError("prompt is too long: new input exceeds the estimated Antigravity context budget")
@@ -342,7 +367,10 @@ export class AntigravityRun {
   }
   private writeInput(prompt: string, imageTokens = 0): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
-    this.promptWrites = this.writtenTokens
+    this.resultsSinceReport = 0
+    this.activitySinceReport = true
+    this.lastUsageIndex = undefined
+    this.lastActivityIndex = undefined
     this.child!.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n")
   }
   private writeReplayStep(): void {
@@ -482,11 +510,23 @@ export class AntigravityRun {
           const cid = step?.conversation_id ?? event.conversation_id
           const isParentConversation = cid === undefined || (this.conversationId !== undefined && cid === this.conversationId)
           const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
-          if (isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")) this.activitySinceReport = true
+          const index = step?.step_index
+          const isParentStep = isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")
+          if (isParentStep && !isParentUsage) {
+            this.activitySinceReport = true
+            if (index !== undefined) this.lastActivityIndex = Math.max(this.lastActivityIndex ?? index, index)
+          }
           if (isParentUsage) {
             this.outputTokens += usage.output
-            this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
-            this.activitySinceReport = false
+            const applied = index === undefined ? this.lastUsageIndex === undefined : this.lastUsageIndex === undefined || index > this.lastUsageIndex
+            if (applied) {
+              // Any write since the previous report opens a new round; a report without new writes keeps the previous round held.
+              const unread = this.writtenTokens > (this.report?.writes ?? 0) ? this.resultsSinceReport : this.report?.unread ?? 0
+              this.report = { total: usage.input + usage.cache + usage.output, writes: this.writtenTokens, unread }
+              this.resultsSinceReport = 0
+              if (index !== undefined) this.lastUsageIndex = index
+              this.activitySinceReport = false
+            }
           }
           if (this.loadingHistory) {
             if (step?.step_type === "tool" || step?.step_type === "subagent") {
@@ -547,7 +587,8 @@ export class AntigravityRun {
               this.structuredText = JSON.stringify(event.result.structured_output)
             }
             // The final reported call has read every accepted tool result.
-            if (!this.stopped && !this.activitySinceReport && this.reportedOffset !== undefined) this.reportedOffset += this.promptWrites - this.writtenTokens
+            const reportedLast = this.lastActivityIndex === undefined || (this.lastUsageIndex !== undefined && this.lastUsageIndex >= this.lastActivityIndex)
+            if (!this.stopped && !this.activitySinceReport && reportedLast && this.report) this.report.unread = 0
             if (!this.stopped && this.reusable) {
               this.runtime.completed++
               this.pauseModelTimer()
@@ -710,8 +751,7 @@ export class AntigravityRun {
       if ((!this.runtime.promptBytes || Buffer.byteLength(fullPrompt) <= this.runtime.promptBytes) && estimateAgTextTokens(fullPrompt) <= maxTokens) {
         this.steps = [...context.pre, fullPrompt]
       } else {
-        const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
-        const remainingContext = this.runtime.historyLimits.contextBudget(request.model) - Math.max(this.writtenTokens, observed) - this.outputTokens - imageTokens
+        const remainingContext = this.runtime.historyLimits.contextBudget(request.model) - this.usedContext - imageTokens
         const split = planAgLatestContent(renderRequest, native, this.promptSuffix, Math.min(this.runtime.promptBytes || this.runtime.historyLimits.stepBytes, this.runtime.historyLimits.stepBytes), maxTokens, remainingContext, true)
         if (!split) throw new AntigravityError("prompt is too long: live tool continuation could not be split")
         this.steps = [...context.pre, ...split]
@@ -802,7 +842,9 @@ export class AntigravityRun {
       }
     }
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
+    const batchTokens = estimateAgTextTokens(batch) + 32 + imageTokens
+    this.writtenTokens += batchTokens
+    this.resultsSinceReport += batchTokens
     this.activitySinceReport = true
     clearTimeout(this.pendingTimer)
     this.delivered = []

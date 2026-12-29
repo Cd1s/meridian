@@ -115,20 +115,14 @@ interface PromptTemplate {
   prefix: string
   suffix: string
   bytes: number
-  ascii: number
-}
-
-function asciiCount(text: string): number {
-  let count = 0
-  for (let index = 0; index < text.length; index++) if (text.charCodeAt(index) <= 0x7f) count++
-  return count
+  tokens: number
 }
 
 function promptTemplate(rendered: string, encodedSentinel: string): PromptTemplate {
   const at = rendered.lastIndexOf(encodedSentinel)
   if (at < 0) throw new AntigravityError('Cannot construct a deterministic latest-request prompt template')
   const prefix = rendered.slice(0, at), suffix = rendered.slice(at + encodedSentinel.length)
-  return { prefix, suffix, bytes: Buffer.byteLength(prefix) + Buffer.byteLength(suffix), ascii: asciiCount(prefix) + asciiCount(suffix) }
+  return { prefix, suffix, bytes: Buffer.byteLength(prefix) + Buffer.byteLength(suffix), tokens: agTextTokenWeight(prefix) + agTextTokenWeight(suffix) }
 }
 
 function encodedFragment(fragment: string): string {
@@ -143,8 +137,7 @@ function fitsTemplate(template: PromptTemplate, fragment: string, limit: number,
   const encoded = encodedFragment(fragment)
   const bytes = template.bytes + Buffer.byteLength(encoded)
   if (limit && bytes > limit) return false
-  const ascii = template.ascii + asciiCount(encoded)
-  return Math.ceil(Math.max(bytes / 4, bytes - ascii * 0.75)) <= tokenLimit
+  return Math.ceil(template.tokens + agTextTokenWeight(encoded)) <= tokenLimit
 }
 
 function fitsLatestPrompt(prompt: string, limit: number, tokenLimit: number): boolean {

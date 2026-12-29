@@ -1,9 +1,13 @@
 import { describe, expect, it } from "bun:test"
 import {
   BUILTIN_MODEL_PRICING,
+  HAIKU_55_LONG_PROMPT_THRESHOLD,
   resolveModelPricing,
   estimateRequestCostUsd,
   computeCostEstimate,
+  computeCostEstimateFromGroups,
+  costPromptTierThresholds,
+  type CostAggregationGroup,
 } from "../telemetry/pricing"
 import { computeSummary } from "../telemetry/percentiles"
 import type { RequestMetric } from "../telemetry/types"
@@ -56,10 +60,20 @@ describe("resolveModelPricing", () => {
       inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.2, cacheWritePerMTok: 2.5,
     })
   })
-  it("prices Opus 5.5 including its reduced cache-read rate", () => {
-    expect(resolveModelPricing("claude-opus-5-5[1m]")).toEqual({
-      inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5,
-    })
+  it("prices Sonnet 5.6 including its 0.05x cache-read rate", () => {
+    for (const model of ["claude-sonnet-5-6", "claude-sonnet-5-6[1m]"]) {
+      expect(resolveModelPricing(model)).toEqual({
+        inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5,
+      })
+    }
+    expect(resolveModelPricing("claude-sonnet-5-5")?.cacheReadPerMTok).toBe(0.2)
+  })
+  it("prices Opus 5.5 and Opus 5.6 including their reduced cache-read rate", () => {
+    for (const model of ["claude-opus-5-5[1m]", "claude-opus-5-6", "claude-opus-5-6[1m]"]) {
+      expect(resolveModelPricing(model)).toEqual({
+        inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5,
+      })
+    }
     expect(resolveModelPricing("claude-opus-5")?.inputPerMTok).toBe(5)
   })
   it("prices Fable 5.2 and Mythos 5.2 including their reduced cache-read rate", () => {
@@ -417,5 +431,52 @@ describe("computeSummary costEstimate integration", () => {
       overrides,
     )
     expect(summary.costEstimate.totalUsd).toBeCloseTo(10, 6)
+  })
+})
+
+describe("costPromptTierThresholds and computeCostEstimateFromGroups", () => {
+  it("returns sorted unique positive thresholds including Haiku 5.5, built-in OpenAI tiers, and overrides", () => {
+    const thresholds = costPromptTierThresholds({
+      "custom-tier-model": {
+        inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25,
+        contextTiers: [
+          { aboveInputTokens: 272_000, inputPerMTok: 2, outputPerMTok: 4, cacheReadPerMTok: 0.2, cacheWritePerMTok: 2.5 },
+          { aboveInputTokens: 50_000, inputPerMTok: 1.5, outputPerMTok: 3, cacheReadPerMTok: 0.15, cacheWritePerMTok: 1.875 },
+          { aboveInputTokens: 0, inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25 },
+          { aboveInputTokens: Number.NaN, inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25 },
+        ],
+      },
+    })
+    expect(thresholds).toEqual([50_000, HAIKU_55_LONG_PROMPT_THRESHOLD, 272_000])
+    for (let i = 1; i < thresholds.length; i++) {
+      expect(thresholds[i]!).toBeGreaterThan(thresholds[i - 1]!)
+    }
+  })
+
+  it("matches computeCostEstimate for Haiku 5.5, OpenAI context tiers, overrides, unpriced models, and null profiles", () => {
+    const overrides = {
+      "claude-opus-4-8": { inputPerMTok: 10, outputPerMTok: 50, cacheReadPerMTok: 1, cacheWritePerMTok: 12.5 },
+    }
+    const groups: CostAggregationGroup[] = [
+      { profileId: "acct", model: "haiku", requestModel: "claude-haiku-5-5", resolvedModel: null, maxPromptTokens: 100_000, requests: 2, inputTokens: 160_000, outputTokens: 2_000, cacheReadTokens: 40_000, cacheCreationTokens: 0 },
+      { profileId: "acct", model: "haiku", requestModel: "claude-haiku-5-5", resolvedModel: null, maxPromptTokens: 100_001, requests: 1, inputTokens: 90_001, outputTokens: 1_000, cacheReadTokens: 10_000, cacheCreationTokens: 0 },
+      { profileId: null, model: "gpt-5.4", requestModel: "gpt-5.4", resolvedModel: null, maxPromptTokens: 272_000, requests: 1, inputTokens: 200_000, outputTokens: 5_000, cacheReadTokens: 72_000, cacheCreationTokens: 0 },
+      { profileId: null, model: "gpt-5.4", requestModel: "gpt-5.4", resolvedModel: null, maxPromptTokens: 272_001, requests: 1, inputTokens: 200_001, outputTokens: 5_000, cacheReadTokens: 72_000, cacheCreationTokens: 0 },
+      { profileId: "override-acct", model: "opus", requestModel: "claude-opus-4-8", resolvedModel: null, maxPromptTokens: 10_000, requests: 1, inputTokens: 10_000, outputTokens: 1_000, cacheReadTokens: 0, cacheCreationTokens: 0 },
+      { profileId: "acct", model: "mystery-model", requestModel: "mystery-model", resolvedModel: null, maxPromptTokens: 1_000, requests: 3, inputTokens: 3_000, outputTokens: 300, cacheReadTokens: 0, cacheCreationTokens: 0 },
+      { profileId: "empty", model: "sonnet", requestModel: null, resolvedModel: null, maxPromptTokens: 0, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 },
+    ]
+    const rows: RequestMetric[] = [
+      makeMetric({ profileId: "acct", model: "haiku", requestModel: "claude-haiku-5-5", inputTokens: 80_000, outputTokens: 1_000, cacheReadInputTokens: 20_000, cacheCreationInputTokens: 0 }),
+      makeMetric({ profileId: "acct", model: "haiku", requestModel: "claude-haiku-5-5", inputTokens: 80_000, outputTokens: 1_000, cacheReadInputTokens: 20_000, cacheCreationInputTokens: 0 }),
+      makeMetric({ profileId: "acct", model: "haiku", requestModel: "claude-haiku-5-5", inputTokens: 90_001, outputTokens: 1_000, cacheReadInputTokens: 10_000, cacheCreationInputTokens: 0 }),
+      makeMetric({ model: "gpt-5.4", requestModel: "gpt-5.4", inputTokens: 200_000, outputTokens: 5_000, cacheReadInputTokens: 72_000, cacheCreationInputTokens: 0 }),
+      makeMetric({ model: "gpt-5.4", requestModel: "gpt-5.4", inputTokens: 200_001, outputTokens: 5_000, cacheReadInputTokens: 72_000, cacheCreationInputTokens: 0 }),
+      makeMetric({ profileId: "override-acct", model: "opus", requestModel: "claude-opus-4-8", inputTokens: 10_000, outputTokens: 1_000, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }),
+      makeMetric({ profileId: "acct", model: "mystery-model", requestModel: "mystery-model", inputTokens: 1_000, outputTokens: 100, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }),
+      makeMetric({ profileId: "acct", model: "mystery-model", requestModel: "mystery-model", inputTokens: 1_000, outputTokens: 100, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }),
+      makeMetric({ profileId: "acct", model: "mystery-model", requestModel: "mystery-model", inputTokens: 1_000, outputTokens: 100, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }),
+    ]
+    expect(computeCostEstimateFromGroups(groups, overrides)).toEqual(computeCostEstimate(rows, overrides))
   })
 })

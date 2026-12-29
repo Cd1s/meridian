@@ -226,12 +226,13 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
 | `MERIDIAN_AGY_STREAM_HOLD_MS` | `45000` | Milliseconds to hold SSE HTTP `200` before first validated output (max `90000`, `0` disables) |
+| `MERIDIAN_AGY_MAX_REQUEST_MIB` | `8` | Maximum request body in MiB, including base64 attachments, and maximum Responses expanded-history size when resolving `previous_response_id`. Positive safe integers above 256 are capped at 256. Invalid values use 8. Raising this increases potential memory use per request, not the conversation attachment budget or the separate 16 MiB per-entry / 64 MiB total local Responses storage budget (requests exceeding 16 MiB should use `store: false`). |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. It does not apply to tool results for a live call, which reach agy as MCP replies (see [Warm context and cold replay](#warm-context-and-cold-replay)). `0` disables it. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | By model | Overrides the estimated context budget for every model on the instance (integer 1–1048576). The estimate reserves output space. Provider limits and retention may differ. |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `100%` | Asks agy to use its full reported model window before auto-compacting. An explicit operator value is passed through unchanged. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input; only a request whose newest turn or client contract cannot fit one input is split into several inputs without this flag. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | unset | Unset/empty: cold history uses one trimmed input, while an oversized newest turn, contract, or delta uses the lossless multi-step split (`#1649`). Set to `1` to also opt into experimental multi-step cold replay (with lossless split fallback). Set to `0` to explicitly disable both multi-step cold replay and `#1649` splitting, restoring the 1.97.0 single-input cold-trim/400 policy (live MCP tool-result batches remain unaffected). |
 | `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each multi-step input; 1–190000. |
 | `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step inputs including the final request; 1–64. |
 
@@ -268,7 +269,7 @@ is created. Streaming responses also hold committing HTTP `200` for up to
 `MERIDIAN_AGY_STREAM_HOLD_MS` (default 45 s, max 90 s; `0` commits immediately)
 until validated output begins so pre-output failures return real HTTP statuses
 and `Retry-After` to gateways; no `ping` heartbeats are sent while held, and
-failures after commit/timeout are still delivered as SSE `event: error`. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
+failures after commit/timeout are still delivered as SSE `event: error`. Bodies default to an 8 MiB cap (`MERIDIAN_AGY_MAX_REQUEST_MIB`); upstream stdout is capped at 16 MiB.
 Prompts use stdin to avoid OS argument-size limits. Shutdown terminates owned
 process groups and closes the MCP listener. Because child processes are spawned
 detached and receive `--print-timeout` equal to `turnMaxDurationMs` (two hours
@@ -300,9 +301,12 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTim
   `-low`/`-medium`/`-high`/`-xhigh` suffix on a Gemini model slug remains
   authoritative over `output_config.effort`, while unsuffixed Gemini models
   select the closest discovered effort variant. Adaptive thinking is accepted,
-  but no private reasoning transcript is synthesized. Google-hosted Claude does
-  not support this effort override: select its account model as advertised, with
-  client thinking controls off. Gemini effort variants can always be selected as
+  but no private reasoning transcript is synthesized. On Google-hosted Claude,
+  a suffixed slug is not rewritten (a conflicting `output_config.effort` is
+  rejected with 400), while a bare family slug (for example
+  `claude-opus-5-5`) plus effort selects the matching discovered variant when the
+  account offers it (with `xhigh`/`max` clamped to `high`); keep client thinking
+  controls off. Gemini effort variants can always be selected as
   separate model slugs.
 - `max_tokens` is included as a prompt instruction; the CLI does not expose a
   native hard output-token cap. Health reports this as `advisory`.
@@ -642,7 +646,7 @@ user message or inside `tool_result.content`. Public HTTPS image sources use
 and DNS result is validated; loopback, private/special-use addresses, credentials
 and non-443 ports are refused. Connections pin the validated address, forward no
 account credentials, and allow at most three redirects and 6 MiB per image.
-The existing 8 MiB request limit includes base64 bytes. Meridian validates the
+The request body limit (8 MiB by default) includes base64 bytes. Meridian validates the
 encoding and media signature, writes the supplied bytes into its private turn
 workspace, and replaces them with attachment references in the CLI prompt.
 Only exact generated attachment paths are allowed through the native viewer.
@@ -704,15 +708,18 @@ Matching live conversations already submit only the new input. The per-step
 and context budgets bound how far that reuse can grow. The context budget uses
 the larger of Meridian's own input estimate and the latest model call agy
 reported, including its cache reads, so agy's system prompt and native file
-reads count too. Tool results accepted after Meridian's latest prompt to agy stay charged on
-top of that call until a later reported call covers them (see the backend
+reads count too. Within a tool loop, the newest round of tool results stays
+charged on top of that call, because agy can read a result after the call that
+reports it. A long loop can therefore be refused before agy's real context is
+full (see the backend
 [spec](../src/proxy/backends/SPEC.md#input-and-context-budgets)). On context
 exhaustion,
 the next ordinary continuation starts a fresh trimmed conversation, which can
 then reuse its process again. A cold replay can shorten or omit older completed
 turns. The latest user instruction and complete retained tool pairs are kept.
 
-When even the newest turn cannot fit one input, Meridian splits the request
+When even the newest turn cannot fit one input (and `MERIDIAN_AGY_CHUNKED_HISTORY`
+is not explicitly set to `0`), Meridian splits the request
 across several inputs in the same agy process instead of failing. This applies
 to new, restored and warm conversations. Completed history goes in its own
 inputs, as with optional chunking. Then, only as far as needed, the client's
@@ -749,10 +756,24 @@ The split uses the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOK
 fails before the model starts, and its error lists the sizes of the tool
 definitions, system text, messages and any steering. A single-input cold trim
 never drops steering that follows the user's typed request; when keeping it
-does not fit, the request goes to the split instead.
-The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
-overestimating many dense CJK inputs. With the default settings, a CJK-only input
-around 54 KB may now need splitting even though it fit the older byte guard.
+does not fit, the request goes to the split instead (or returns 400 if
+`MERIDIAN_AGY_CHUNKED_HISTORY=0`).
+Setting `MERIDIAN_AGY_CHUNKED_HISTORY=0` explicitly differs from leaving it
+unset: unset keeps `#1649`'s lossless multi-step split enabled for oversized
+newest turns, contracts, and warm/restored deltas, whereas `0` disables both
+opt-in chunked history and `#1649` splitting, restoring the 1.97.0 single-step
+cold-trim behavior (warm-overflow deltas retire the warm process and fall back
+to a single trimmed cold input; unsplittable newest turns or deltas return 400
+`prompt is too long`). Live client tool-result batches continue traveling over
+MCP replies/spill files regardless of this flag.
+The step estimate charges ASCII at `bytes / 4` (`0.25` tokens/char), 2-byte
+UTF-8 code points (`U+0080`–`U+07FF`: Latin Extended, Greek, Cyrillic,
+Armenian, Hebrew, Arabic, etc.) at `0.75` tokens/char (`0.375` per byte), and
+3+/4-byte UTF-8 code points (CJK, emoji, etc.) at `1` token per UTF-8 byte,
+avoiding the former 2-token/char overestimate on Cyrillic while keeping a
+conservative allowance for dense CJK/emoji and an empirical safety margin across the measured Arabic/Hebrew prose samples (the estimate is not a strict upper bound for arbitrary input). With the
+default settings, a CJK-only input
+around 54 KB may still need splitting even though it fit the older byte guard.
 The 52,000-token step estimate leaves a margin below the observed
 64,000-token single-step limit. The separate model context budgets also apply
 to history that spans multiple input steps.
@@ -854,7 +875,10 @@ snapshots survive restart. Limits measure serialized records, not physical SQLit
 file size. The SQLite file is private (0600), and an OS-backed exclusive guard
 prevents concurrent services from owning the same state. Missing, expired, deleted, evicted and unstored
 IDs return 404; clients can recover by resending their complete history. Expanded
-input is limited to 8 MiB before any model call. A response exceeding its storage
+input is bounded by `MERIDIAN_AGY_MAX_REQUEST_MIB` (default 8 MiB) before any
+model call; `AgResponseStore` (`store: true`) retains its separate 16 MiB
+per-entry and 64 MiB total local storage budget, so requests exceeding 16 MiB
+should use `store: false`. A response exceeding its storage
 budget fails rather than advertising a retrievable ID. Keep a client-side history
 for longer sessions and reliable recovery.
 
@@ -883,8 +907,9 @@ returns the same explicitly labeled estimate.
 
 `/v1/messages/count_tokens` returns `input_tokens`, `estimated: true`, the
 `x-meridian-token-count: estimate` header and an `estimation` object. It uses
-an estimate of ASCII bytes divided by four plus a conservative allowance for
-each non-ASCII UTF-8 byte and images. Hidden CLI context and
+an estimate of ASCII bytes divided by four, `0.75` tokens per 2-byte UTF-8
+code point (`U+0080`–`U+07FF`, e.g. Cyrillic, Greek, Arabic, Hebrew, Latin
+Extended), one token per 3+/4-byte UTF-8 byte (CJK, emoji, etc.), and images. Hidden CLI context and
 unprocessed PDF/audio/video contents are excluded and explicitly counted in
 `excluded_unprocessed_media`. It performs no fetching, rendering, transcription
 or model call. It is neither an exact tokenizer nor an upper-bound quota estimate.
@@ -910,8 +935,8 @@ audio. Short events between frames and non-speech sounds are not preserved.
 A video with audio fails if transcription dependencies are missing, rather than
 silently omitting its sound. The same blocks work inside client tool results.
 
-All attachments require the client-tool bridge opt-in. Request bodies remain
-8 MiB; a live conversation has a 32 MiB materialization budget and 64 rendered
+All attachments require the client-tool bridge opt-in. Request bodies are capped
+at 8 MiB by default; a live conversation has a 32 MiB materialization budget and 64 rendered
 images. Media preparation participates in request cancellation and deadlines.
 Missing local dependencies return actionable errors. These adapters are not
 native multimodal input APIs; the provider card labels that distinction.

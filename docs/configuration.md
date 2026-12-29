@@ -2,7 +2,14 @@
 
 Claude is the default backend. Set `MERIDIAN_BACKEND=antigravity` to select the
 official agy CLI backend; its permissions, models and environment variables are
-documented in the [Antigravity guide](antigravity.md). Claude SDK settings below
+documented in the [Antigravity guide](antigravity.md). In particular,
+`MERIDIAN_AGY_CHUNKED_HISTORY=0` explicitly disables both opt-in chunked history
+and multi-step request splitting (leaving it unset keeps single-input cold trim
+with lossless splitting only when a newest turn, contract, or delta cannot fit
+one input), and Antigravity's token estimator charges ASCII at `bytes / 4`,
+2-byte UTF-8 code points (`U+0080`–`U+07FF`, e.g. Cyrillic, Greek, Arabic,
+Hebrew, Latin Extended) at `0.75` tokens/char, and 3+/4-byte UTF-8 bytes at
+`1` token/byte. Claude SDK settings below
 do not automatically apply to Antigravity.
 
 [← Back to README](../README.md)
@@ -75,7 +82,7 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_NO_COMPACTION_NOTE` | — | unset | Set to `1` (or `true`) as a kill-switch to suppress `[meridian] Claude Code compacted …` notes even if `MERIDIAN_COMPACTION_NOTE=1` is set. Non-stream headers and logs stay. |
 | `MERIDIAN_TELEMETRY_PERSIST` | `CLAUDE_PROXY_TELEMETRY_PERSIST` | unset | Enable SQLite telemetry persistence. Data survives proxy restarts. |
 | `MERIDIAN_TELEMETRY_DB` | `CLAUDE_PROXY_TELEMETRY_DB` | `~/.config/meridian/telemetry.db` | SQLite database path (when persistence is enabled) |
-| `MERIDIAN_TELEMETRY_RETENTION_DAYS` | `CLAUDE_PROXY_TELEMETRY_RETENTION_DAYS` | `7` | Days to retain telemetry data before cleanup |
+| `MERIDIAN_TELEMETRY_RETENTION_DAYS` | `CLAUDE_PROXY_TELEMETRY_RETENTION_DAYS` | `30` | Days to retain telemetry data before cleanup. The home page's per-account cost is a 30-day total, so a shorter retention makes that figure partial. |
 | `MERIDIAN_TRANSCRIPT_RETENTION_DAYS` | `CLAUDE_PROXY_TRANSCRIPT_RETENTION_DAYS` | unset (off) | **Opt-in.** `1`-`3650` turns on Claude Code's own cleanup in request processes and the idle sweep, which deletes **all** of its files older than that many days in each profile's config directory, not only transcripts. `0` pins it off over a saved setting; any other value is ignored. Wins over `transcriptRetentionDays` in `settings.json` (or the `/settings` page). See [Transcript retention](#transcript-retention). |
 | `MERIDIAN_TRANSCRIPT_SWEEP_INTERVAL_MS` | `CLAUDE_PROXY_TRANSCRIPT_SWEEP_INTERVAL_MS` | `10800000` (3 hours) | Only with transcript retention on. How often Meridian looks for profile config directories Claude Code has not cleaned for a day and runs its cleanup there in an idle process. `0` turns the idle sweep off. See [Transcript retention](#transcript-retention). |
 | `MERIDIAN_DEFAULT_PROFILE` | — | *(first profile)* | Default profile ID when no header is sent |
@@ -106,6 +113,23 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_CREDENTIALS_READONLY` | `CLAUDE_PROXY_CREDENTIALS_READONLY` | unset | Set to `1` to forbid this instance from refreshing or writing OAuth credentials. For a second instance sharing another's credential files — see [Read-only credentials](#read-only-credentials). |
 
 †These are Meridian context defaults, not a billing guarantee. Availability and extended-context charges depend on the model and account; consult [Anthropic model configuration](https://code.claude.com/docs/en/model-config#extended-context). Historical Max/Team tests do not establish entitlement for another account.
+
+### Opus and Sonnet 5.6
+
+Request `claude-opus-5-6` or `claude-sonnet-5-6` explicitly. Both have a native
+1M context window, support up to 128K output tokens, and require Claude Code
+**2.1.354 or newer** (the bundled floor). Select a compatible executable in
+Settings or via `MERIDIAN_CLAUDE_PATH` if using an older system binary. The bare
+`opus` and `sonnet` aliases remain on 5.5. Thinking is always-on adaptive with
+a default effort of `medium` (`low`, `medium`, `high`, `xhigh`, or `max`);
+Meridian refuses `disabled` and manual `enabled` thinking with HTTP 400 before
+SDK dispatch. Disable any per-adapter override that forces thinking off or sets
+a manual budget. API list pricing is $4/$20 per million tokens with $0.20 cache
+reads (0.05× input) for Opus 5.6 and $2/$10 with $0.10 cache reads (0.05×
+input) for Sonnet 5.6. See the
+[Opus](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide)
+and [Sonnet](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide)
+migration guides.
 
 ### Haiku 5.5
 
@@ -544,6 +568,8 @@ it may still need to load chunks. Direct `bun run bin/cli.ts` execution is label
 builds retain the existing local-build display and cannot claim disk freshness.
 Unavailable Git before certification falls back to an uncertified archive build;
 failed build gates never fall back or consume a successful-build number.
+
+Provenance Git reads do not write back refreshed index data or take the checkout's optional index lock.
 
 **The update check is off by default.** Nothing contacts the registry until you
 turn it on, either in the **Updates** section of `/settings` or in
