@@ -307,7 +307,8 @@ export class AntigravityRun {
       return this.admitPlannedSteps([assertAgStep(full, promptBytes, maxTokens)], imageTokens, request.max_tokens)
     }
     if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return this.admitPlannedSteps([full], imageTokens, request.max_tokens)
-    if (!splitAllowed) throw new AntigravityError("prompt is too long: structured output and native grants require a single input step")
+    // Structured output and native grants keep the single-input policy: trim, never split.
+    if (!splitAllowed) return this.admitPlannedSteps([renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: singleTokens, estimateTokens: estimateAgTextTokens })], imageTokens, request.max_tokens)
     if (limits.chunked && !request.output_config?.format &&
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents &&
       estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) + imageTokens <= contextTokens) {

@@ -906,12 +906,15 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     // Above Linux's 128 KiB single-argument limit, below the byte limit past which agy drops the end of a prompt.
     expect((await send({ ...initial("a".repeat(150000)), tools: [] })).status).toBe(200)
   })
-  it("splits a current request agy would silently cut short into ordered input steps", async () => {
+  it("rejects an unsplittable structured request agy would silently cut short, but trims a long structured conversation", async () => {
     const { send } = fixture()
+    const format = { format: { type: "json_schema", schema: { type: "object" } } }
+    const history = Array.from({ length: 12 }, (_, i) => [{ role: "user", content: `Q${i} ` + "h".repeat(20000) }, { role: "assistant", content: `A${i}` }]).flat()
+    expect((await send({ ...initial(), messages: [...history, { role: "user", content: "Answer now" }], tools: [], output_config: format })).status).toBe(200)
     // Structured output keeps the single-input policy, so the default split does not apply.
     const response = await send({ ...initial("a".repeat(200000)), tools: [], output_config: { format: { type: "json_schema", schema: { type: "object" } } } })
     expect(response.status).toBe(400)
-    expect(await response.text()).toContain("single input step")
+    expect(await response.text()).toContain("prompt is too long")
   })
   it("delivers an unindexed final text frame after an indexed input marker", async () => {
     const { send } = fixture()
